@@ -89,7 +89,6 @@ def load_csv(path: str, explicit_header: Optional[List[str]] = None) -> List[dic
 
 def parse_instance(rows: List[dict]) -> Instance:
     """Parse and validate rows into an Instance. Raises ValueError on bad data."""
-    # --- column check ---
     if not rows:
         raise ValueError("Empty dataset")
     missing = [c for c in REQUIRED_COLUMNS if c not in rows[0]]
@@ -100,6 +99,11 @@ def parse_instance(rows: List[dict]) -> Instance:
     seen_ids: Set[int] = set()
 
     for i, row in enumerate(rows):
+        for col in REQUIRED_COLUMNS:
+            val = row.get(col)
+            if val is None or (col != "successors" and str(val).strip() == ""):
+                raise ValueError(f"Row {i}: missing required field {col!r}")
+
         try:
             op_id = int(row["idOperation"])
         except ValueError:
@@ -109,32 +113,42 @@ def parse_instance(rows: List[dict]) -> Instance:
             raise ValueError(f"Duplicate idOperation {op_id}")
         seen_ids.add(op_id)
 
-        duration = int(row["operationDuration"])
+        try:
+            duration = int(row["operationDuration"])
+            rt = int(row["resourceType"])
+            sp = int(row["SP"])
+            req_units = int(row["requiredResourceUnits"])
+            consumption = float(row["consumption"])
+            tid = int(row["idTurnaround"])
+            release = int(row["SIBT/TIBT"])
+            target = int(row["SOBT/TOBT"])
+            stand = int(row["idStand"])
+        except ValueError as exc:
+            raise ValueError(f"Task {op_id}: invalid numeric field ({exc})") from exc
+
+        name = str(row["operationName"]).strip()
+        if not name:
+            raise ValueError(f"Task {op_id}: empty operationName")
         if duration <= 0:
             raise ValueError(f"Task {op_id}: non-positive duration {duration}")
-
-        rt = int(row["resourceType"])
-        sp = int(row["SP"])
-        req_units = int(row["requiredResourceUnits"])
-        consumption = float(row["consumption"])
-        tid = int(row["idTurnaround"])
-        release = int(row["SIBT/TIBT"])
-        target = int(row["SOBT/TOBT"])
-        stand = int(row["idStand"])
-        name = row["operationName"].strip()
-
-        # Basic sanity
         if rt < 0 or rt > 7:
             raise ValueError(f"Task {op_id}: unexpected resourceType {rt}")
         if sp < 1 or sp > 5:
             raise ValueError(f"Task {op_id}: SP {sp} out of 1-5")
         if req_units < 0:
             raise ValueError(f"Task {op_id}: negative requiredResourceUnits {req_units}")
-        # Type 0 must have req_units == 0
         if rt == 0 and req_units != 0:
             raise ValueError(f"Task {op_id}: resourceType 0 but requiredResourceUnits={req_units}")
+        if rt > 0 and req_units == 0:
+            raise ValueError(f"Task {op_id}: resourceType {rt} but requiredResourceUnits=0")
+        if release < 0 or target < 0:
+            raise ValueError(f"Task {op_id}: negative timing release={release} target={target}")
+        if stand <= 0:
+            raise ValueError(f"Task {op_id}: invalid idStand {stand}")
 
-        succs = _parse_successors(row["successors"])
+        succs = _parse_successors(str(row["successors"]))
+        if len(set(succs)) != len(succs):
+            raise ValueError(f"Task {op_id}: duplicate successor IDs in {succs}")
 
         task = Task(
             id=op_id, name=name, duration=duration,
@@ -165,16 +179,55 @@ def parse_instance(rows: List[dict]) -> Instance:
     # --- acyclicity check via topological sort ---
     _check_acyclic(tasks)
 
-    # --- unique push-back per turnaround ---
-    pushback_ids: List[int] = []
-    pb_per_ta: Dict[int, List[int]] = {}
+    # --- per-turnaround consistency: stand, release, target, exact push-back, reachability ---
+    tasks_by_ta: Dict[int, List[Task]] = {}
     for task in tasks.values():
-        if task.is_pushback:
-            pushback_ids.append(task.id)
-            pb_per_ta.setdefault(task.turnaround_id, []).append(task.id)
-    for ta_id, pbs in pb_per_ta.items():
+        tasks_by_ta.setdefault(task.turnaround_id, []).append(task)
+
+    pushback_ids: List[int] = []
+    for ta_id in sorted(tasks_by_ta):
+        ta_tasks = tasks_by_ta[ta_id]
+
+        stands = {t.stand_id for t in ta_tasks}
+        if len(stands) != 1:
+            raise ValueError(f"Turnaround {ta_id} has inconsistent idStand values: {sorted(stands)}")
+
+        releases = {t.release for t in ta_tasks}
+        if len(releases) != 1:
+            raise ValueError(f"Turnaround {ta_id} has inconsistent SIBT/TIBT values: {sorted(releases)}")
+
+        targets = {t.target for t in ta_tasks}
+        if len(targets) != 1:
+            raise ValueError(f"Turnaround {ta_id} has inconsistent SOBT/TOBT values: {sorted(targets)}")
+
+        pbs = [t.id for t in ta_tasks if t.is_pushback]
+        if len(pbs) == 0:
+            raise ValueError(f"Turnaround {ta_id} has no push-back operation")
         if len(pbs) > 1:
             raise ValueError(f"Turnaround {ta_id} has multiple push-backs: {pbs}")
+
+        pb_id = pbs[0]
+        pushback_ids.append(pb_id)
+
+        if tasks[pb_id].successors:
+            raise ValueError(
+                f"Turnaround {ta_id} push-back {pb_id} has unexpected successors {tasks[pb_id].successors}"
+            )
+
+        # Verify all tasks in the turnaround lead to the push-back operation
+        seen: Set[int] = {pb_id}
+        stack = [pb_id]
+        while stack:
+            cur = stack.pop()
+            for pred_id in tasks[cur].predecessors:
+                if pred_id not in seen:
+                    seen.add(pred_id)
+                    stack.append(pred_id)
+        disconnected = [t.id for t in ta_tasks if t.id not in seen]
+        if disconnected:
+            raise ValueError(
+                f"Turnaround {ta_id} has task(s) {sorted(disconnected)} that do not lead to push-back {pb_id}"
+            )
 
     # --- resource groups ---
     resource_groups: Dict[Tuple[int, int], List[int]] = {}
@@ -183,7 +236,7 @@ def parse_instance(rows: List[dict]) -> Instance:
             key = (task.sp, task.resource_type)
             resource_groups.setdefault(key, []).append(task.id)
 
-    turnaround_ids = sorted(set(t.turnaround_id for t in tasks.values()))
+    turnaround_ids = sorted(tasks_by_ta.keys())
 
     return Instance(
         tasks=tasks,

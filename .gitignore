@@ -20,5 +20,6 @@ coverage/
 Thumbs.db
 data/raw/
 data/processed/
+results/
 *.joblib
 *.pkl

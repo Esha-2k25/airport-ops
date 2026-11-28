@@ -1,0 +1,89 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: airportops-postgres
+    environment:
+      POSTGRES_DB: ${PGDATABASE:-airportops}
+      POSTGRES_USER: ${PGUSER:-airportops}
+      POSTGRES_PASSWORD: ${PGPASSWORD:-airportops_dev}
+    ports:
+      - "${PGPORT:-5432}:5432"
+    volumes:
+      - airportops_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PGUSER:-airportops} -d ${PGDATABASE:-airportops}"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  operations_api:
+    build:
+      context: .
+      dockerfile: services/operations_api/Dockerfile
+    container_name: airportops-operations-api
+    environment:
+      DATABASE_URL: postgresql://${PGUSER:-airportops}:${PGPASSWORD:-airportops_dev}@postgres:5432/${PGDATABASE:-airportops}
+      DATA_ROOT: /app/data/raw
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./data/raw:/app/data/raw:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health').read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  optimization_worker:
+    build:
+      context: .
+      dockerfile: services/optimization_worker/Dockerfile
+    container_name: airportops-optimization-worker
+    environment:
+      DATABASE_URL: postgresql://${PGUSER:-airportops}:${PGPASSWORD:-airportops_dev}@postgres:5432/${PGDATABASE:-airportops}
+      WORKER_POLL_INTERVAL_S: "1.0"
+      VISIBILITY_TIMEOUT_S: "180"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  risk_worker:
+    build:
+      context: .
+      dockerfile: services/risk_worker/Dockerfile
+    container_name: airportops-risk-worker
+    environment:
+      DATABASE_URL: postgresql://${PGUSER:-airportops}:${PGPASSWORD:-airportops_dev}@postgres:5432/${PGDATABASE:-airportops}
+      WORKER_POLL_INTERVAL_S: "1.0"
+      VISIBILITY_TIMEOUT_S: "180"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  analytics_service:
+    build:
+      context: .
+      dockerfile: services/analytics_service/Dockerfile
+    container_name: airportops-analytics-service
+    environment:
+      DATABASE_URL: postgresql://${PGUSER:-airportops}:${PGPASSWORD:-airportops_dev}@postgres:5432/${PGDATABASE:-airportops}
+      DATA_ROOT: /app/data/raw
+      WORKER_POLL_INTERVAL_S: "1.0"
+    ports:
+      - "8004:8004"
+    volumes:
+      - ./data/raw:/app/data/raw:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8004/health').read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  airportops_pgdata:
