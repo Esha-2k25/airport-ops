@@ -7,7 +7,7 @@ services:
       POSTGRES_USER: ${PGUSER:-airportops}
       POSTGRES_PASSWORD: ${PGPASSWORD:-airportops_dev}
     ports:
-      - "${PGPORT:-5432}:5432"
+      - "127.0.0.1:${PG_HOST_PORT:-55432}:5432"
     volumes:
       - airportops_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -25,7 +25,7 @@ services:
       DATABASE_URL: postgresql://${PGUSER:-airportops}:${PGPASSWORD:-airportops_dev}@postgres:5432/${PGDATABASE:-airportops}
       DATA_ROOT: /app/data/raw
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     volumes:
       - ./data/raw:/app/data/raw:ro
     depends_on:
@@ -73,7 +73,7 @@ services:
       DATA_ROOT: /app/data/raw
       WORKER_POLL_INTERVAL_S: "1.0"
     ports:
-      - "8004:8004"
+      - "127.0.0.1:8004:8004"
     volumes:
       - ./data/raw:/app/data/raw:ro
     depends_on:
@@ -81,6 +81,24 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8004/health').read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: airportops-frontend
+    ports:
+      - "127.0.0.1:3000:80"
+    depends_on:
+      operations_api:
+        condition: service_healthy
+      analytics_service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/healthz"]
       interval: 5s
       timeout: 3s
       retries: 10
