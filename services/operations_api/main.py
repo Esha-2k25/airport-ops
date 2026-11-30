@@ -35,9 +35,136 @@ DATA_ROOT = os.environ.get("DATA_ROOT", "data/raw")
 queue = PostgresQueueAdapter()
 
 
+DEMO_SCENARIO_NAME = "Airport Operations Demo"
+DEMO_SOURCE_FILENAME = "FPE.csv"
+
+
+def _ensure_demo_scenario_sync() -> dict:
+    """Idempotently ensure the default Airport Operations Demo scenario exists."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            # Advisory lock prevents duplicate creation under concurrent requests
+            cur.execute("SELECT pg_advisory_xact_lock(742019)")
+            cur.execute(
+                """
+                SELECT id::text AS id, name, source_filename, version, config_json, metadata_json, created_at
+                FROM scenarios
+                WHERE name = %s AND version = 1
+                LIMIT 1
+                """,
+                (DEMO_SCENARIO_NAME,),
+            )
+            existing = cur.fetchone()
+            if existing:
+                conn.commit()
+                return {**existing, "created": False}
+
+    csv_path = find_csv(DATA_ROOT, DEMO_SOURCE_FILENAME)
+    rows = load_csv(csv_path)
+    inst = parse_instance(rows)
+    cap = build_snapshot_capacity(inst, "default", None)
+    cp_starts = compute_critical_path(inst)
+    cp_metrics = pushback_cp_metrics(inst, cp_starts)
+    cp_by_ta = {m["ta_id"]: m for m in cp_metrics}
+    cp_summary = critical_path_summary(cp_metrics)
+    summary = instance_summary(inst)
+    horizon = compute_default_horizon(inst)
+    scenario_id = str(uuid.uuid4())
+    config_json = {
+        "profile": "default",
+        "capacity_overrides": {},
+        "capacity": capacity_to_json(cap),
+        "target_buffer": 0,
+        "default_horizon": horizon,
+    }
+    metadata_json = {
+        "summary": summary,
+        "critical_path": cp_summary,
+        "is_demo": True,
+    }
+
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(742019)")
+            cur.execute(
+                """
+                SELECT id::text AS id, name, source_filename, version, config_json, metadata_json, created_at
+                FROM scenarios
+                WHERE name = %s AND version = 1
+                LIMIT 1
+                """,
+                (DEMO_SCENARIO_NAME,),
+            )
+            existing = cur.fetchone()
+            if existing:
+                conn.commit()
+                return {**existing, "created": False}
+
+            cur.execute(
+                """
+                INSERT INTO scenarios (id, name, source_filename, version, config_json, metadata_json)
+                VALUES (%s, %s, %s, 1, %s::jsonb, %s::jsonb)
+                """,
+                (scenario_id, DEMO_SCENARIO_NAME, DEMO_SOURCE_FILENAME, json.dumps(config_json), json.dumps(metadata_json)),
+            )
+            ta_rows = [
+                (
+                    scenario_id,
+                    ta_id,
+                    inst.tasks[cp_by_ta[ta_id]["pb_task_id"]].stand_id,
+                    inst.tasks[cp_by_ta[ta_id]["pb_task_id"]].release,
+                    inst.tasks[cp_by_ta[ta_id]["pb_task_id"]].target,
+                    inst.tasks[cp_by_ta[ta_id]["pb_task_id"]].id,
+                    cp_by_ta[ta_id]["cp_start"],
+                )
+                for ta_id in inst.turnaround_ids
+            ]
+            cur.executemany(
+                """
+                INSERT INTO turnarounds
+                    (scenario_id, turnaround_id, stand_id, sibt, sobt, pushback_op_id, cp_pushback_start)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                ta_rows,
+            )
+            op_rows = [
+                (
+                    scenario_id, t.id, t.turnaround_id, t.name, t.duration,
+                    json.dumps(t.successors), t.resource_type, t.sp,
+                    t.required_units, t.consumption, t.release, t.target,
+                    t.stand_id, t.is_pushback,
+                )
+                for t in inst.tasks.values()
+            ]
+            cur.executemany(
+                """
+                INSERT INTO operations
+                    (scenario_id, op_id, turnaround_id, operation_name, duration, successors_json,
+                     resource_type, sp, required_units, consumption, sibt, sobt, stand_id, is_pushback)
+                VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                op_rows,
+            )
+            cur.execute(
+                """
+                SELECT id::text AS id, name, source_filename, version, config_json, metadata_json, created_at
+                FROM scenarios
+                WHERE id = %s
+                """,
+                (scenario_id,),
+            )
+            created_row = cur.fetchone()
+        conn.commit()
+    return {**created_row, "created": True}
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    try:
+        _ensure_demo_scenario_sync()
+    except FileNotFoundError:
+        pass
     yield
 
 
@@ -157,6 +284,16 @@ def health():
 
 
 # ── Scenarios & Source Data ───────────────────────────────────────────────────
+
+@app.post("/api/operations/scenarios/ensure-demo")
+def ensure_demo_scenario():
+    try:
+        return _ensure_demo_scenario_sync()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Demo validation failed: {exc}")
+
 
 @app.post("/api/operations/scenarios/import", status_code=201)
 def import_scenario(req: ImportScenarioRequest):
@@ -550,12 +687,15 @@ def submit_job(req: JobSubmitRequest):
         inst = instance_from_snapshot_tasks(task_dicts)
         sc_cfg = scenario["config_json"]
         profile = req.profile or sc_cfg.get("profile", "default")
-        merged_overrides = dict(sc_cfg.get("capacity_overrides", {}))
         if req.capacity_overrides is not None:
-            merged_overrides.update(req.capacity_overrides)
+            effective_overrides = dict(req.capacity_overrides)
+        elif req.profile is None:
+            effective_overrides = dict(sc_cfg.get("capacity_overrides", {}))
+        else:
+            effective_overrides = {}
 
         try:
-            cap = build_snapshot_capacity(inst, profile, merged_overrides)
+            cap = build_snapshot_capacity(inst, profile, effective_overrides)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"Invalid job capacity config: {exc}")
 

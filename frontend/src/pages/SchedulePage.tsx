@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { AlertCircle, CheckCircle2, Play, ZoomIn, ZoomOut } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Play } from 'lucide-react';
 import { api } from '../api/client';
-import { useJobPoller } from '../hooks/useJobPoller';
 import type {
   CandidateSummary,
   JobRecord,
@@ -11,85 +10,105 @@ import type {
   ScheduleKPIs,
   TaskInterval,
 } from '../types/api';
-import {
-  formatRelTime,
-  RESOURCE_COLORS,
-  RESOURCE_TYPE_LABELS,
-  statusTagClass,
-} from '../utils/domain';
+import { PROFILE_LABELS } from '../utils/domain';
+import { aircraftStandLabel, formatUserError, plainResourceName } from '../utils/plainText';
 
 interface SchedulePageProps {
   activeScenario: Scenario | null;
-  onJobUpdated: () => void;
+  jobs: JobRecord[];
+  onSubmitJob: (payload: Record<string, unknown>) => Promise<string | null>;
 }
 
-export function SchedulePage({ activeScenario, onJobUpdated }: SchedulePageProps) {
-  const [jobs, setJobs] = useState<JobRecord[]>([]);
-  const [selectedJobId, setSelectedJobId] = useState<string>('');
-  const [compareJobId, setCompareJobId] = useState<string>('');
-  const [jobResult, setJobResult] = useState<JobResultsResponse | null>(null);
-  const [compareResult, setCompareResult] = useState<JobResultsResponse | null>(null);
-  const [loadingResults, setLoadingResults] = useState(false);
+const TASK_DISPLAY_NAME: Record<string, string> = {
+  deboarding: 'Passenger exit',
+  'unloading baggage': 'Unload baggage',
+  'loading baggage': 'Load baggage',
+  'cleaning cabin': 'Clean cabin',
+  catering: 'Catering service',
+  fuelling: 'Refuel aircraft',
+  'change water': 'Potable water',
+  'toilet services': 'Toilet service',
+  boarding: 'Passenger boarding',
+  'push-back': 'Push-back',
+};
 
-  // Submission controls
-  const [profile, setProfile] = useState<string>(activeScenario?.config_json.profile ?? 'default');
+function friendlyTaskName(name: string): string {
+  const key = name.trim().toLowerCase();
+  return TASK_DISPLAY_NAME[key] ?? name;
+}
+
+// Strictly 4 colors max for the timeline
+function timelineBarColor(iv: TaskInterval): { color: string; group: string } {
+  if (iv.is_pushback || iv.resource_type === 7) {
+    return { color: 'var(--tl-pushback)', group: 'Push-back' };
+  }
+  if (iv.resource_type === 4) {
+    return { color: 'var(--tl-fuel)', group: 'Refuelling' };
+  }
+  if (iv.resource_type === 0) {
+    return { color: 'var(--tl-passengers)', group: 'Passengers' };
+  }
+  return { color: 'var(--tl-servicing)', group: 'Cabin & ramp service' };
+}
+
+export function SchedulePage({ activeScenario, jobs, onSubmitJob }: SchedulePageProps) {
+  const scheduleJobs = useMemo(
+    () => jobs.filter((j) => j.job_type === 'schedule'),
+    [jobs]
+  );
+
+  const [selectedJobId, setSelectedJobId] = useState<string>('');
+  const [jobResult, setJobResult] = useState<JobResultsResponse | null>(null);
+  const [loadingResults, setLoadingResults] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  // Technical settings (collapsed inside "Technical details")
+  const [profile, setProfile] = useState<string>('default');
   const [runCpsat, setRunCpsat] = useState(true);
   const [timeLimitSec, setTimeLimitSec] = useState(15);
   const [targetBuffer, setTargetBuffer] = useState(0);
 
-  // Gantt filters & zoom
-  const [taFilter, setTaFilter] = useState('');
-  const [opTypeFilter, setOpTypeFilter] = useState<string>('all');
-  const [spFilter, setSpFilter] = useState<string>('all');
-  const [lateOnly, setLateOnly] = useState(false);
-  const [pxPerMin, setPxPerMin] = useState(6);
-  const [pageIdx, setPageIdx] = useState(0);
+  // Single aircraft focus by default
+  const [selectedTaId, setSelectedTaId] = useState<number | null>(null);
   const [selectedTask, setSelectedTask] = useState<TaskInterval | null>(null);
-  const pageSize = 12;
 
-  const loadJobs = async (scenarioId: string, preferredId?: string) => {
-    const resp = await api.listJobs(scenarioId, 'schedule');
-    const succeeded = resp.jobs.filter((j) => j.status === 'succeeded');
-    setJobs(resp.jobs);
-    if (preferredId) {
-      setSelectedJobId(preferredId);
-    } else if (succeeded.length > 0 && !resp.jobs.some((j) => j.id === selectedJobId)) {
-      setSelectedJobId(succeeded[0].id);
-      if (succeeded.length > 1) {
-        setCompareJobId(succeeded[1].id);
+  const activeRunningJob =
+    scheduleJobs.find((j) => j.status === 'queued' || j.status === 'running') ?? null;
+
+  useEffect(() => {
+    const succeeded = scheduleJobs.filter((j) => j.status === 'succeeded');
+    if (succeeded.length === 0) {
+      if (scheduleJobs.length === 0) {
+        setSelectedJobId('');
+        setJobResult(null);
+      } else if (!scheduleJobs.some((j) => j.id === selectedJobId)) {
+        setSelectedJobId(scheduleJobs[0].id);
       }
-    } else if (resp.jobs.length === 0) {
-      setSelectedJobId('');
-      setJobResult(null);
+      return;
     }
-  };
-
-  const poller = useJobPoller({
-    onComplete: async (finished) => {
-      onJobUpdated();
-      if (activeScenario) {
-        await loadJobs(activeScenario.id, finished.id);
-      }
-    },
-  });
+    const current = scheduleJobs.find((j) => j.id === selectedJobId);
+    if (!current || current.status !== 'succeeded') {
+      setSelectedJobId(succeeded[0].id);
+    }
+  }, [scheduleJobs, selectedJobId]);
 
   useEffect(() => {
     setSelectedTask(null);
-    setPageIdx(0);
+    setSelectedTaId(null);
     if (activeScenario) {
-      setProfile(activeScenario.config_json.profile);
-      setTargetBuffer(activeScenario.config_json.target_buffer ?? 0);
-      void loadJobs(activeScenario.id);
-    } else {
-      setJobs([]);
-      setSelectedJobId('');
-      setJobResult(null);
+      setProfile('default');
+      setTargetBuffer(0);
     }
   }, [activeScenario?.id]);
 
+  const selectedJobStatus = scheduleJobs.find((j) => j.id === selectedJobId)?.status;
   useEffect(() => {
     if (!selectedJobId) {
       setJobResult(null);
+      return;
+    }
+    if (selectedJobStatus === 'queued' || selectedJobStatus === 'running') {
       return;
     }
     let cancelled = false;
@@ -108,39 +127,7 @@ export function SchedulePage({ activeScenario, onJobUpdated }: SchedulePageProps
     return () => {
       cancelled = true;
     };
-  }, [selectedJobId]);
-
-  useEffect(() => {
-    if (!compareJobId) {
-      setCompareResult(null);
-      return;
-    }
-    let cancelled = false;
-    api
-      .getJobResults(compareJobId, false)
-      .then((res) => {
-        if (!cancelled) setCompareResult(res);
-      })
-      .catch(() => {
-        if (!cancelled) setCompareResult(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [compareJobId]);
-
-  const handleSubmit = async () => {
-    if (!activeScenario || poller.busy) return;
-    await poller.submit({
-      scenario_id: activeScenario.id,
-      job_type: 'schedule',
-      profile,
-      target_buffer: targetBuffer,
-      time_limit_sec: timeLimitSec,
-      run_cpsat: runCpsat,
-    });
-    onJobUpdated();
-  };
+  }, [selectedJobId, selectedJobStatus]);
 
   const resultItem = jobResult?.results?.[0];
   const kpis: ScheduleKPIs | undefined = resultItem?.metrics?.kpis;
@@ -154,711 +141,440 @@ export function SchedulePage({ activeScenario, onJobUpdated }: SchedulePageProps
     return map;
   }, [kpis]);
 
-  const groupedRows = useMemo(() => {
-    const byTa = new Map<number, TaskInterval[]>();
+  const aircraftList = useMemo(() => {
+    const map = new Map<number, { taId: number; standId: number }>();
     intervals.forEach((iv) => {
-      if (opTypeFilter !== 'all' && iv.resource_type !== Number(opTypeFilter)) return;
-      if (spFilter !== 'all' && iv.sp !== Number(spFilter)) return;
-      const list = byTa.get(iv.turnaround_id) ?? [];
-      list.push(iv);
-      byTa.set(iv.turnaround_id, list);
+      if (!map.has(iv.turnaround_id)) {
+        map.set(iv.turnaround_id, { taId: iv.turnaround_id, standId: iv.stand_id });
+      }
     });
-
-    const rows: Array<{
-      taId: number;
-      standId: number;
-      tasks: Array<TaskInterval & { lane: number }>;
-      laneCount: number;
-      pb: PerPushbackKPI | undefined;
-    }> = [];
-    Array.from(byTa.keys())
-      .sort((a, b) => a - b)
-      .forEach((taId) => {
-        const pb = pbByTa.get(taId);
-        if (taFilter.trim()) {
-          const q = taFilter.trim().toLowerCase();
-          const matchTa = `ta-${taId}`.includes(q) || String(taId) === q;
-          const matchStand = pb ? `st-${pb.stand_id}`.includes(q) || String(pb.stand_id) === q : false;
-          if (!matchTa && !matchStand) return;
-        }
-        if (lateOnly && (!pb || pb.orig_tardiness === 0)) return;
-        const list = (byTa.get(taId) ?? []).slice().sort((a, b) => a.start - b.start || a.task_id - b.task_id);
-        // Pack overlapping concurrent operations onto distinct non-overlapping sub-lanes
-        const laneEnds: number[] = [];
-        const lanedTasks: Array<TaskInterval & { lane: number }> = list.map((iv) => {
-          let assigned = laneEnds.findIndex((endMin) => endMin <= iv.start);
-          if (assigned === -1) {
-            assigned = laneEnds.length;
-            laneEnds.push(iv.finish);
-          } else {
-            laneEnds[assigned] = iv.finish;
-          }
-          return { ...iv, lane: assigned };
-        });
-        rows.push({
-          taId,
-          standId: list[0]?.stand_id ?? pb?.stand_id ?? 0,
-          tasks: lanedTasks,
-          laneCount: Math.max(1, laneEnds.length),
-          pb,
-        });
-      });
-    return rows;
-  }, [intervals, opTypeFilter, spFilter, taFilter, lateOnly, pbByTa]);
-
-  const totalPages = Math.max(1, Math.ceil(groupedRows.length / pageSize));
-  const safePageIdx = Math.min(pageIdx, totalPages - 1);
-  const visibleRows = groupedRows.slice(safePageIdx * pageSize, (safePageIdx + 1) * pageSize);
-
-  const maxTimelineMin = useMemo(() => {
-    if (intervals.length === 0) return 180;
-    const maxFinish = intervals.reduce((acc, iv) => Math.max(acc, iv.finish, iv.target), 0);
-    return Math.max(120, Math.ceil((maxFinish + 15) / 30) * 30);
+    return Array.from(map.values()).sort((a, b) => a.taId - b.taId);
   }, [intervals]);
 
-  const tickMarks = useMemo(() => {
-    const step = pxPerMin < 5 ? 30 : 15;
-    const marks: number[] = [];
-    for (let m = 0; m <= maxTimelineMin; m += step) marks.push(m);
-    return marks;
-  }, [maxTimelineMin, pxPerMin]);
+  // Default strictly to the first aircraft (Aircraft 01 · Stand 5)
+  useEffect(() => {
+    if (aircraftList.length > 0 && (selectedTaId === null || !aircraftList.some((a) => a.taId === selectedTaId))) {
+      setSelectedTaId(aircraftList[0].taId);
+      setSelectedTask(null);
+    }
+  }, [aircraftList, selectedTaId]);
 
-  const compareKpis: ScheduleKPIs | undefined = compareResult?.results?.[0]?.metrics?.kpis;
+  const activeTaId = selectedTaId ?? aircraftList[0]?.taId ?? null;
+  const activeAircraftTasks = useMemo(() => {
+    if (activeTaId === null) return [];
+    return intervals
+      .filter((iv) => iv.turnaround_id === activeTaId)
+      .slice()
+      .sort((a, b) => a.start - b.start || a.task_id - b.task_id);
+  }, [intervals, activeTaId]);
+
+  const activePb = activeTaId !== null ? pbByTa.get(activeTaId) : undefined;
+
+  const trackWindow = useMemo(() => {
+    if (activeAircraftTasks.length === 0) return { min: 0, max: 60, span: 60 };
+    const minStart = activeAircraftTasks.reduce((acc, t) => Math.min(acc, t.release, t.start), Infinity);
+    const maxFinish = activeAircraftTasks.reduce(
+      (acc, t) => Math.max(acc, t.finish, t.target),
+      activePb?.T ?? 0
+    );
+    const minAligned = Math.max(0, Math.floor(minStart / 15) * 15);
+    const maxAligned = Math.max(minAligned + 45, Math.ceil((maxFinish + 10) / 15) * 15);
+    return { min: minAligned, max: maxAligned, span: maxAligned - minAligned };
+  }, [activeAircraftTasks, activePb]);
+
+  const ticks = useMemo(() => {
+    const step = trackWindow.span > 120 ? 30 : 15;
+    const list: number[] = [];
+    for (let m = trackWindow.min; m <= trackWindow.max; m += step) {
+      list.push(m);
+    }
+    return list;
+  }, [trackWindow]);
 
   if (!activeScenario) {
     return (
       <div className="empty-state">
-        <strong>No scenario loaded</strong>
-        <span>Import a dataset on Operations overview before running schedule optimization.</span>
+        <strong>Loading servicing plan...</strong>
       </div>
     );
   }
+
+  const runSchedule = async (useDefaults: boolean) => {
+    if (submitting || activeRunningJob) return;
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      const id = await onSubmitJob({
+        scenario_id: activeScenario.id,
+        job_type: 'schedule',
+        profile: useDefaults ? 'default' : profile,
+        capacity_overrides: {},
+        target_buffer: useDefaults ? 0 : targetBuffer,
+        time_limit_sec: useDefaults ? 15 : timeLimitSec,
+        run_cpsat: useDefaults ? true : runCpsat,
+      });
+      if (id) setSelectedJobId(id);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : 'Unable to start schedule calculation');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const selectedJobObj = scheduleJobs.find((j) => j.id === selectedJobId) ?? null;
+  const greedyCand = candidates?.greedy;
+  const cpsatCand = candidates?.cpsat;
+  const greedyDelay = greedyCand?.total_tardiness ?? null;
+  const bestDelay = kpis?.total_orig_tardiness ?? null;
+  const minutesSaved =
+    greedyDelay !== null && bestDelay !== null ? Math.max(0, greedyDelay - bestDelay) : null;
+  const pctSaved =
+    greedyDelay && greedyDelay > 0 && minutesSaved !== null
+      ? ((minutesSaved / greedyDelay) * 100).toFixed(1)
+      : '0.0';
+
+  const currentIdx = aircraftList.findIndex((a) => a.taId === activeTaId);
+  const goPrevAircraft = () => {
+    if (currentIdx > 0) {
+      setSelectedTaId(aircraftList[currentIdx - 1].taId);
+      setSelectedTask(null);
+    }
+  };
+  const goNextAircraft = () => {
+    if (currentIdx >= 0 && currentIdx < aircraftList.length - 1) {
+      setSelectedTaId(aircraftList[currentIdx + 1].taId);
+      setSelectedTask(null);
+    }
+  };
+
+  const activeError =
+    submitError || (selectedJobObj?.status === 'failed' ? selectedJobObj.error_message || 'Plan failed' : null);
+  const formattedError = activeError ? formatUserError(activeError) : null;
 
   return (
     <>
       <div className="page-header">
         <div>
-          <h1 className="page-title">Schedule optimization</h1>
+          <h1 className="page-title">Plan</h1>
           <p className="page-subtitle">
-            Nonpreemptive ground-operation scheduling with cumulative provider resource pools. Compare greedy priority baseline against OR-Tools CP-SAT and inspect critical-path lower bounds.
+            Compare the standard servicing order with the improved plan, then check one aircraft at a time below.
           </p>
         </div>
 
         <div className="page-actions">
-          <div className="field-group">
-            <label htmlFor="sched-profile" className="field-label">Capacity profile</label>
-            <select
-              id="sched-profile"
-              className="select select-sm"
-              value={profile}
-              onChange={(e) => setProfile(e.target.value)}
-            >
-              <option value="default">default</option>
-              <option value="tight">tight</option>
-              <option value="loose">loose</option>
-              <option value="shortage">shortage</option>
-            </select>
-          </div>
-
-          <div className="field-group">
-            <label htmlFor="sched-algo" className="field-label">Solver mode</label>
-            <select
-              id="sched-algo"
-              className="select select-sm"
-              value={runCpsat ? 'cpsat' : 'greedy'}
-              onChange={(e) => setRunCpsat(e.target.value === 'cpsat')}
-            >
-              <option value="cpsat">Greedy + CP-SAT</option>
-              <option value="greedy">Greedy baseline only</option>
-            </select>
-          </div>
-
-          {runCpsat && (
-            <div className="field-group">
-              <label htmlFor="sched-limit" className="field-label">CP-SAT limit (s)</label>
-              <input
-                id="sched-limit"
-                type="number"
-                min={1}
-                max={60}
-                className="input input-sm mono"
-                style={{ width: '82px' }}
-                value={timeLimitSec}
-                onChange={(e) => setTimeLimitSec(Math.max(1, Math.min(60, Number(e.target.value) || 15)))}
-              />
-            </div>
-          )}
-
-          <div className="field-group">
-            <label htmlFor="sched-buffer" className="field-label">Target buffer (min)</label>
-            <input
-              id="sched-buffer"
-              type="number"
-              min={0}
-              max={120}
-              className="input input-sm mono"
-              style={{ width: '84px' }}
-              value={targetBuffer}
-              onChange={(e) => setTargetBuffer(Math.max(0, Number(e.target.value) || 0))}
-            />
-          </div>
-
           <button
             type="button"
-            className="btn btn-primary btn-sm"
-            onClick={() => void handleSubmit()}
-            disabled={poller.busy}
-            style={{ marginTop: '18px' }}
+            className="btn btn-primary"
+            disabled={submitting || Boolean(activeRunningJob)}
+            onClick={() => void runSchedule(true)}
           >
-            <Play size={14} strokeWidth={1.5} />
-            {poller.busy ? 'Optimizing...' : 'Run schedule'}
+            <Play size={16} strokeWidth={1.75} />
+            {activeRunningJob
+              ? 'Building plan...'
+              : submitting
+                ? 'Starting...'
+                : 'Rebuild plan'}
           </button>
         </div>
       </div>
 
-      {/* Live async poller status */}
-      {poller.job && (poller.polling || poller.job.status !== 'succeeded') && (
-        <div className={`notice ${poller.job.status === 'failed' ? 'danger' : ''}`} role="status">
-          <AlertCircle size={16} strokeWidth={1.5} />
-          <span>
-            Job <span className="mono">{poller.job.id.slice(0, 8)}</span> status:{' '}
-            <strong className="mono">{poller.job.status}</strong>
-            {poller.job.worker_id ? ` on ${poller.job.worker_id}` : ''}
-            {poller.error ? ` — ${poller.error}` : ''}
-          </span>
+      {formattedError && (
+        <div className="error-card" role="alert">
+          <strong>What happened: {formattedError.whatHappened}</strong>
+          <span>Why: {formattedError.why}</span>
+          <span>What to do: {formattedError.whatToDo}</span>
         </div>
       )}
 
-      {poller.error && !poller.job && (
-        <div className="notice danger" role="alert">
-          <AlertCircle size={16} strokeWidth={1.5} />
-          <span>{poller.error}</span>
+      {activeRunningJob && (
+        <div className="progress-strip" role="status">
+          Finding the order of servicing tasks with the fewest late minutes (about 15 seconds)...
         </div>
       )}
 
-      {/* Historical job selector */}
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '12px' }}>
-          <label htmlFor="job-result-select" className="field-label">Displayed schedule run</label>
-          <select
-            id="job-result-select"
-            className="select select-sm mono"
-            value={selectedJobId}
-            onChange={(e) => {
-              setSelectedJobId(e.target.value);
-              setSelectedTask(null);
-            }}
-            style={{ minWidth: '280px' }}
-          >
-            {jobs.length === 0 ? (
-              <option value="">No schedule jobs submitted</option>
-            ) : (
-              jobs.map((j) => (
-                <option key={j.id} value={j.id}>
-                  {j.id.slice(0, 8)} · {j.status} · {new Date(j.created_at).toLocaleTimeString()}
-                </option>
-              ))
-            )}
-          </select>
-
-          <label htmlFor="job-compare-select" className="field-label">Compare against</label>
-          <select
-            id="job-compare-select"
-            className="select select-sm mono"
-            value={compareJobId}
-            onChange={(e) => setCompareJobId(e.target.value)}
-            style={{ minWidth: '220px' }}
-          >
-            <option value="">None</option>
-            {jobs
-              .filter((j) => j.status === 'succeeded' && j.id !== selectedJobId)
-              .map((j) => (
-                <option key={j.id} value={j.id}>
-                  {j.id.slice(0, 8)} · {new Date(j.created_at).toLocaleTimeString()}
-                </option>
-              ))}
-          </select>
-        </div>
-
-        {resultItem && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span className={`status-tag ${statusTagClass(resultItem.solver_status)}`}>
-              {resultItem.selected_algorithm?.toUpperCase()} · {resultItem.solver_status}
+      {/* Before / After Comparison First (Max 3 Headline Numbers) */}
+      {resultItem && kpis && (
+        <section className="metric-strip" aria-label="Before and after comparison">
+          <div className="metric-cell">
+            <span className="metric-label">Before (standard order)</span>
+            <span className="metric-value">
+              {greedyDelay !== null ? `${greedyDelay} min` : '—'}
             </span>
-            <span className={`status-tag ${statusTagClass(resultItem.validation_passed)}`}>
-              <CheckCircle2 size={12} strokeWidth={1.5} />
-              {resultItem.validation_passed ? 'Checker passed' : 'Validation failed'}
-            </span>
-            <span className="mono" style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-              {resultItem.runtime_s.toFixed(2)}s
+            <span className="metric-detail">
+              {greedyCand?.num_late ?? '—'} aircraft leave late
             </span>
           </div>
-        )}
-      </div>
 
-      {/* KPI Strip + Baseline vs CP-SAT */}
-      {resultItem && kpis && (
-        <>
-          <section className="metric-strip" aria-label="Schedule metrics">
-            <div className="metric-cell">
-              <span className="metric-label">Original-target tardiness</span>
-              <span className="metric-value" style={{ color: 'var(--accent)' }}>
-                {kpis.total_orig_tardiness} min
-              </span>
-              <span className="metric-detail">
-                {kpis.num_late} / {kpis.per_pushback.length} late push-backs
-                {kpis.target_buffer > 0 ? ` · buffered (+${kpis.target_buffer}m): ${kpis.total_adjusted_tardiness} min` : ''}
-              </span>
-            </div>
-            <div className="metric-cell">
-              <span className="metric-label">Theoretical lower bound (E)</span>
-              <span className="metric-value">{kpis.total_lb_tardiness} min</span>
-              <span className="metric-detail">{kpis.num_lb_late} targets unreachable without contention</span>
-            </div>
-            <div className="metric-cell">
-              <span className="metric-label">Excess tardiness above bound</span>
-              <span className="metric-value" style={{ color: 'var(--warn)' }}>
-                {kpis.total_excess_tardiness} min
-              </span>
-              <span className="metric-detail">Extra scheduling time: {kpis.total_extra_sched_time} min</span>
-            </div>
-            <div className="metric-cell">
-              <span className="metric-label">Solver objective / bound</span>
-              <span className="metric-value">
-                {resultItem.metrics.objective ?? '—'} / {resultItem.metrics.bound ?? '—'}
-              </span>
-              <span className="metric-detail">
-                {resultItem.metrics.fallback_used
-                  ? 'Greedy fallback preserved'
-                  : `Selected ${resultItem.selected_algorithm}`}
-              </span>
-            </div>
-            {compareKpis && (
-              <div className="metric-cell">
-                <span className="metric-label">Delta vs comparison run</span>
-                <span
-                  className="metric-value"
-                  style={{
-                    color:
-                      kpis.total_orig_tardiness - compareKpis.total_orig_tardiness <= 0
-                        ? 'var(--ok)'
-                        : 'var(--warn)',
-                  }}
-                >
-                  {kpis.total_orig_tardiness - compareKpis.total_orig_tardiness > 0 ? '+' : ''}
-                  {kpis.total_orig_tardiness - compareKpis.total_orig_tardiness} min
-                </span>
-                <span className="metric-detail">Comparison run: {compareKpis.total_orig_tardiness} min</span>
-              </div>
-            )}
-          </section>
+          <div className="metric-cell">
+            <span className="metric-label">After (improved plan)</span>
+            <span className="metric-value" style={{ color: 'var(--accent)' }}>
+              {bestDelay} min
+            </span>
+            <span className="metric-detail">
+              {kpis.num_late} of {kpis.per_pushback.length} aircraft leave late
+            </span>
+          </div>
 
-          {/* Greedy vs CP-SAT candidate breakdown */}
-          {candidates && (
-            <section className="panel">
-              <div className="panel-header">
-                <h2 className="panel-title">Baseline vs optimized candidate comparison</h2>
-                <span className="panel-meta">Both candidates independently validated by schedule checker before selection</span>
-              </div>
-              <div className="table-wrap">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Candidate</th>
-                      <th>Solver status</th>
-                      <th>Validation</th>
-                      <th className="right">Tardiness</th>
-                      <th className="right">Late aircraft</th>
-                      <th className="right">Objective / bound</th>
-                      <th className="right">Runtime</th>
-                      <th className="right">Selected</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {[candidates.greedy, candidates.cpsat]
-                      .filter((c): c is CandidateSummary => Boolean(c))
-                      .map((cand) => (
-                        <tr key={cand.algorithm}>
-                          <td className="mono">{cand.algorithm}</td>
-                          <td>
-                            <span className={`status-tag ${statusTagClass(cand.solver_status)}`}>
-                              {cand.solver_status}
-                            </span>
-                          </td>
-                          <td>
-                            <span className={`status-tag ${statusTagClass(cand.validation.passed)}`}>
-                              {cand.validation.passed ? 'PASS' : 'FAIL'}
-                            </span>
-                          </td>
-                          <td className="right mono">{cand.total_tardiness ?? '—'} min</td>
-                          <td className="right mono">{cand.num_late ?? '—'}</td>
-                          <td className="right mono">
-                            {cand.objective ?? '—'} / {cand.bound ?? '—'}
-                          </td>
-                          <td className="right mono">{cand.runtime_s.toFixed(3)}s</td>
-                          <td className="right">
-                            {resultItem.selected_algorithm === cand.algorithm ? (
-                              <span className="status-tag ok">Selected</span>
-                            ) : (
-                              <span className="panel-meta">—</span>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-          )}
-        </>
+          <div className="metric-cell">
+            <span className="metric-label">Late minutes saved</span>
+            <span className="metric-value">
+              {minutesSaved !== null ? `${minutesSaved} min` : '—'}
+            </span>
+            <span className="metric-detail">
+              {minutesSaved === 0
+                ? 'Standard order already matched best result'
+                : `${pctSaved}% reduction in total late minutes`}
+            </span>
+          </div>
+        </section>
       )}
 
-      {/* Interactive Gantt Timeline */}
+      {/* Single-Aircraft Timeline Below (Labels Outside Bars, 4 Colours Max) */}
       {loadingResults ? (
-        <div className="panel">Loading schedule intervals...</div>
+        <div className="panel">Loading servicing timeline...</div>
       ) : intervals.length === 0 ? (
         <div className="empty-state">
-          <strong>No schedule timeline to display</strong>
-          <span>Submit a schedule job above to render the interactive ground-operation Gantt timeline.</span>
+          <strong>No servicing plan built yet</strong>
+          <span>Click &ldquo;Rebuild plan&rdquo; above to generate the timeline.</span>
         </div>
       ) : (
-        <section className="panel" style={{ padding: 0, overflow: 'hidden' }} aria-label="Ground operation Gantt timeline">
-          {/* Sticky glass filter & zoom bar */}
+        <section className="panel" aria-label="Aircraft servicing timeline">
           <div
-            className="glass-floating"
             style={{
-              borderRadius: 0,
-              borderLeft: 0,
-              borderRight: 0,
-              borderTop: 0,
-              padding: '12px 16px',
               display: 'flex',
               flexWrap: 'wrap',
               alignItems: 'center',
               justifyContent: 'space-between',
-              gap: '12px',
+              gap: '16px',
+              marginBottom: '20px',
             }}
           >
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px' }}>
-              <input
-                type="search"
-                aria-label="Filter turnaround or stand"
-                className="input input-sm mono"
-                placeholder="Filter TA or stand"
-                value={taFilter}
-                onChange={(e) => {
-                  setTaFilter(e.target.value);
-                  setPageIdx(0);
-                }}
-                style={{ width: '148px' }}
-              />
-              <select
-                aria-label="Filter operation type"
-                className="select select-sm"
-                value={opTypeFilter}
-                onChange={(e) => {
-                  setOpTypeFilter(e.target.value);
-                  setPageIdx(0);
-                }}
-              >
-                <option value="all">All operation types</option>
-                {Object.entries(RESOURCE_TYPE_LABELS).map(([k, lbl]) => (
-                  <option key={k} value={k}>
-                    Type {k}: {lbl}
-                  </option>
-                ))}
-              </select>
-              <select
-                aria-label="Filter service provider"
-                className="select select-sm"
-                value={spFilter}
-                onChange={(e) => {
-                  setSpFilter(e.target.value);
-                  setPageIdx(0);
-                }}
-              >
-                <option value="all">All providers</option>
-                {[1, 2, 3, 4, 5].map((sp) => (
-                  <option key={sp} value={String(sp)}>
-                    SP {sp}
-                  </option>
-                ))}
-              </select>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={lateOnly}
-                  onChange={(e) => {
-                    setLateOnly(e.target.checked);
-                    setPageIdx(0);
-                  }}
-                />
-                Late push-backs only
-              </label>
+            <div>
+              <h2 className="panel-title">
+                {activeTaId !== null
+                  ? aircraftStandLabel(activeTaId, activePb?.stand_id ?? aircraftList[currentIdx]?.standId)
+                  : 'Servicing timeline'}
+              </h2>
+              <span className="panel-meta">
+                {activePb
+                  ? activePb.orig_tardiness > 0
+                    ? `Target departure ${activePb.T} min · Scheduled departure ${activePb.P} min (${activePb.orig_tardiness} min late)`
+                    : `Target departure ${activePb.T} min · Scheduled departure ${activePb.P} min (On time)`
+                  : 'Select an aircraft to view its servicing steps'}
+              </span>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  aria-label="Zoom out timeline"
-                  onClick={() => setPxPerMin((z) => Math.max(3, z - 1))}
-                >
-                  <ZoomOut size={14} strokeWidth={1.5} />
-                </button>
-                <span className="mono" style={{ fontSize: '12px', minWidth: '52px', textAlign: 'center' }}>
-                  {pxPerMin}px/m
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  aria-label="Zoom in timeline"
-                  onClick={() => setPxPerMin((z) => Math.min(14, z + 1))}
-                >
-                  <ZoomIn size={14} strokeWidth={1.5} />
-                </button>
-              </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-label="Previous aircraft"
+                disabled={currentIdx <= 0}
+                onClick={goPrevAircraft}
+              >
+                <ChevronLeft size={16} strokeWidth={1.75} />
+              </button>
 
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={safePageIdx === 0}
-                  onClick={() => setPageIdx((p) => Math.max(0, p - 1))}
-                >
-                  Prev
-                </button>
-                <span className="mono" style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-                  {safePageIdx + 1}/{totalPages} ({groupedRows.length} TA)
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={safePageIdx >= totalPages - 1}
-                  onClick={() => setPageIdx((p) => Math.min(totalPages - 1, p + 1))}
-                >
-                  Next
-                </button>
-              </div>
+              <select
+                aria-label="Choose aircraft"
+                className="select select-sm"
+                value={activeTaId ?? ''}
+                onChange={(e) => {
+                  setSelectedTaId(Number(e.target.value));
+                  setSelectedTask(null);
+                }}
+              >
+                {aircraftList.map((a) => {
+                  const pb = pbByTa.get(a.taId);
+                  const statusNote =
+                    pb && pb.orig_tardiness > 0 ? ` — ${pb.orig_tardiness} min late` : ' — On time';
+                  return (
+                    <option key={a.taId} value={a.taId}>
+                      {aircraftStandLabel(a.taId, a.standId)}
+                      {pb ? statusNote : ''}
+                    </option>
+                  );
+                })}
+              </select>
+
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-label="Next aircraft"
+                disabled={currentIdx < 0 || currentIdx >= aircraftList.length - 1}
+                onClick={goNextAircraft}
+              >
+                <ChevronRight size={16} strokeWidth={1.75} />
+              </button>
             </div>
           </div>
 
-          {/* Operation category legend */}
+          {/* Strictly 4-color legend */}
           <div
             style={{
               display: 'flex',
               flexWrap: 'wrap',
-              gap: '12px',
-              padding: '8px 16px',
-              borderBottom: '1px solid var(--border-subtle)',
-              background: 'var(--bg-rail)',
-              fontSize: '11.5px',
+              gap: '20px',
+              marginBottom: '16px',
+              fontSize: '14px',
               color: 'var(--text-secondary)',
             }}
           >
-            {Object.entries(RESOURCE_TYPE_LABELS).map(([k, lbl]) => (
-              <span key={k} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            {[
+              { color: 'var(--tl-passengers)', label: 'Passengers' },
+              { color: 'var(--tl-servicing)', label: 'Cabin & ramp service' },
+              { color: 'var(--tl-fuel)', label: 'Refuelling' },
+              { color: 'var(--tl-pushback)', label: 'Push-back' },
+            ].map((item) => (
+              <span key={item.label} style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
                 <span
                   style={{
-                    width: '10px',
-                    height: '10px',
-                    borderRadius: '2px',
-                    background: RESOURCE_COLORS[Number(k)],
+                    width: '12px',
+                    height: '12px',
+                    borderRadius: '3px',
+                    background: item.color,
                     display: 'inline-block',
                   }}
                 />
-                {lbl}
+                {item.label}
               </span>
             ))}
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', marginLeft: 'auto' }}>
-              <span style={{ width: '2px', height: '12px', background: 'var(--warn)', display: 'inline-block' }} />
-              Original SOBT target
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+              <span
+                style={{
+                  width: '2px',
+                  height: '14px',
+                  background: 'var(--accent)',
+                  display: 'inline-block',
+                }}
+              />
+              Target departure
             </span>
           </div>
 
-          {/* Timeline grid */}
-          <div style={{ overflowX: 'auto', position: 'relative' }}>
-            <div style={{ minWidth: `${210 + maxTimelineMin * pxPerMin}px` }}>
-              {/* Axis header */}
-              <div
-                style={{
-                  display: 'flex',
-                  borderBottom: '1px solid var(--border-hairline)',
-                  background: 'var(--bg-rail)',
-                  height: '32px',
-                  alignItems: 'center',
-                }}
-              >
-                <div
-                  style={{
-                    width: '210px',
-                    flexShrink: 0,
-                    padding: '0 12px',
-                    fontSize: '11.5px',
-                    color: 'var(--text-muted)',
-                    borderRight: '1px solid var(--border-hairline)',
-                    position: 'sticky',
-                    left: 0,
-                    background: 'var(--bg-rail)',
-                    zIndex: 4,
-                    height: '100%',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                  }}
-                >
-                  <span>Turnaround / Stand</span>
-                  <span>Status</span>
-                </div>
-                <div style={{ position: 'relative', flex: 1, height: '100%' }}>
-                  {tickMarks.map((m) => (
-                    <div
-                      key={m}
-                      className="mono"
-                      style={{
-                        position: 'absolute',
-                        left: `${m * pxPerMin}px`,
-                        top: 0,
-                        bottom: 0,
-                        borderLeft: '1px solid var(--border-subtle)',
-                        paddingLeft: '4px',
-                        fontSize: '11px',
-                        color: 'var(--text-muted)',
-                        display: 'flex',
-                        alignItems: 'center',
-                      }}
-                    >
-                      {formatRelTime(m)}
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* Turnaround rows */}
-              {visibleRows.length === 0 ? (
-                <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-secondary)' }}>
-                  No turnarounds match current filters.
-                </div>
-              ) : (
-                visibleRows.map(({ taId, standId, tasks, laneCount, pb }) => {
-                  const lateMin = pb?.orig_tardiness ?? 0;
-                  const rowHeight = Math.max(44, laneCount * 24 + 12);
-                  return (
-                    <div
-                      key={taId}
-                      style={{
-                        display: 'flex',
-                        borderBottom: '1px solid var(--border-subtle)',
-                        minHeight: `${rowHeight}px`,
-                        alignItems: 'stretch',
-                      }}
-                    >
-                      <div
-                        style={{
-                          width: '210px',
-                          flexShrink: 0,
-                          padding: '6px 12px',
-                          borderRight: '1px solid var(--border-hairline)',
-                          position: 'sticky',
-                          left: 0,
-                          background: 'var(--bg-surface)',
-                          zIndex: 3,
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '8px',
-                        }}
-                      >
-                        <div>
-                          <div className="mono" style={{ fontSize: '12.5px', fontWeight: 500 }}>
-                            TA-{String(taId).padStart(2, '0')} · ST-{standId}
-                          </div>
-                          {pb && (
-                            <div className="mono" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                              E={pb.E}m P={pb.P}m T={pb.T}m
-                            </div>
-                          )}
-                        </div>
-                        {pb && (
-                          <span className={`status-tag ${lateMin > 0 ? 'warn' : 'ok'}`}>
-                            {lateMin > 0 ? `+${lateMin}m` : 'On time'}
-                          </span>
-                        )}
-                      </div>
-
-                      <div style={{ position: 'relative', flex: 1, minHeight: `${rowHeight}px` }}>
-                        {/* Target vertical marker */}
-                        {pb && (
-                          <div
-                            title={`Target SOBT: T+${pb.T}m`}
-                            style={{
-                              position: 'absolute',
-                              left: `${pb.T * pxPerMin}px`,
-                              top: 0,
-                              bottom: 0,
-                              width: '1.5px',
-                              background: 'var(--warn)',
-                              opacity: 0.7,
-                              zIndex: 1,
-                              pointerEvents: 'none',
-                            }}
-                          />
-                        )}
-
-                        {tasks.map((iv) => {
-                          const w = Math.max(4, (iv.finish - iv.start) * pxPerMin);
-                          const isSelected = selectedTask?.task_id === iv.task_id;
-                          return (
-                            <button
-                              key={iv.task_id}
-                              type="button"
-                              onClick={() => setSelectedTask(iv)}
-                              title={`${iv.name} (SP${iv.sp}, ${iv.start}-${iv.finish}m)`}
-                              style={{
-                                position: 'absolute',
-                                left: `${iv.start * pxPerMin}px`,
-                                width: `${w}px`,
-                                top: `${6 + iv.lane * 24}px`,
-                                height: '20px',
-                                borderRadius: '3px',
-                                border: isSelected ? '1.5px solid var(--text-primary)' : '1px solid rgba(10, 14, 19, 0.45)',
-                                background: RESOURCE_COLORS[iv.resource_type] ?? 'var(--op-0)',
-                                color: '#0A1014',
-                                fontSize: '10.5px',
-                                fontWeight: 600,
-                                fontFamily: 'var(--font-sans)',
-                                padding: '0 4px',
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
-                                cursor: 'pointer',
-                                zIndex: iv.is_pushback ? 2 : 1,
-                                textAlign: 'left',
-                              }}
-                            >
-                              {w >= 34 ? iv.name : ''}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
+          {/* Time Header */}
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: '210px 110px minmax(0, 1fr)',
+              alignItems: 'center',
+              padding: '10px 0',
+              borderTop: '1px solid var(--border-hairline)',
+              borderBottom: '1px solid var(--border-hairline)',
+              fontSize: '14px',
+              fontWeight: 600,
+              color: 'var(--text-secondary)',
+            }}
+          >
+            <div>Servicing step</div>
+            <div style={{ textAlign: 'right', paddingRight: '16px' }}>Time</div>
+            <div style={{ position: 'relative', height: '22px' }}>
+              {ticks.map((m) => {
+                const leftPct = ((m - trackWindow.min) / trackWindow.span) * 100;
+                return (
+                  <span
+                    key={m}
+                    className="time-col"
+                    style={{
+                      position: 'absolute',
+                      left: `${leftPct}%`,
+                      transform: leftPct > 92 ? 'translateX(-100%)' : leftPct > 4 ? 'translateX(-50%)' : 'none',
+                      fontSize: '13px',
+                      color: 'var(--text-muted)',
+                    }}
+                  >
+                    {m}m
+                  </span>
+                );
+              })}
             </div>
           </div>
 
-          {/* Selected task inspection drawer */}
+          {/* One Row Per Task — Labels 100% Outside Bars */}
+          <div>
+            {activeAircraftTasks.map((iv) => {
+              const { color, group } = timelineBarColor(iv);
+              const leftPct = Math.max(0, ((iv.start - trackWindow.min) / trackWindow.span) * 100);
+              const widthPct = Math.max(1.2, ((iv.finish - iv.start) / trackWindow.span) * 100);
+              const targetPct = ((iv.target - trackWindow.min) / trackWindow.span) * 100;
+              const isSelected = selectedTask?.task_id === iv.task_id;
+
+              return (
+                <div
+                  key={iv.task_id}
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: '210px 110px minmax(0, 1fr)',
+                    alignItems: 'center',
+                    padding: '10px 0',
+                    borderBottom: '1px solid var(--border-subtle)',
+                    background: isSelected ? 'var(--accent-soft)' : 'transparent',
+                  }}
+                >
+                  <div style={{ paddingRight: '12px' }}>
+                    <div style={{ fontWeight: iv.is_pushback ? 600 : 500, fontSize: '16px' }}>
+                      {friendlyTaskName(iv.name)}
+                    </div>
+                  </div>
+
+                  <div
+                    className="time-col"
+                    style={{
+                      textAlign: 'right',
+                      paddingRight: '16px',
+                      fontSize: '14px',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    {iv.start}–{iv.finish} min
+                  </div>
+
+                  <div style={{ position: 'relative', height: '24px' }}>
+                    {targetPct >= 0 && targetPct <= 100 && (
+                      <div
+                        aria-hidden="true"
+                        style={{
+                          position: 'absolute',
+                          left: `${targetPct}%`,
+                          top: '-10px',
+                          bottom: '-10px',
+                          width: '2px',
+                          background: 'var(--border-strong)',
+                          pointerEvents: 'none',
+                        }}
+                      />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTask(iv)}
+                      aria-label={`${friendlyTaskName(iv.name)}: ${iv.start} to ${iv.finish} minutes`}
+                      style={{
+                        position: 'absolute',
+                        left: `${leftPct}%`,
+                        width: `${widthPct}%`,
+                        top: '2px',
+                        height: '20px',
+                        borderRadius: '4px',
+                        border: isSelected ? '2px solid var(--accent)' : 'none',
+                        background: color,
+                        cursor: 'pointer',
+                        padding: 0,
+                      }}
+                      title={`${friendlyTaskName(iv.name)} (${group}, ${iv.start}–${iv.finish} min)`}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
           {selectedTask && (
             <div
-              className="glass-floating"
               style={{
-                borderRadius: 0,
-                borderLeft: 0,
-                borderRight: 0,
-                borderBottom: 0,
-                padding: '12px 16px',
+                marginTop: '18px',
+                padding: '16px 18px',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--bg-subtle)',
                 display: 'flex',
                 flexWrap: 'wrap',
                 alignItems: 'center',
@@ -866,31 +582,136 @@ export function SchedulePage({ activeScenario, onJobUpdated }: SchedulePageProps
                 gap: '16px',
               }}
             >
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '16px' }}>
-                <div>
-                  <span className="panel-meta">Selected operation</span>
-                  <div style={{ fontWeight: 600 }}>
-                    {selectedTask.name}{' '}
-                    <span className="mono" style={{ color: 'var(--text-secondary)', fontSize: '12px' }}>
-                      #{selectedTask.task_id} · TA-{selectedTask.turnaround_id} · ST-{selectedTask.stand_id}
-                    </span>
-                  </div>
-                </div>
-                <div className="mono" style={{ fontSize: '12.5px' }}>
-                  Provider: <strong>SP{selectedTask.sp}</strong> · Resource:{' '}
-                  <strong>{RESOURCE_TYPE_LABELS[selectedTask.resource_type]}</strong> ({selectedTask.required_units} unit)
-                </div>
-                <div className="mono" style={{ fontSize: '12.5px' }}>
-                  Window: <strong>{selectedTask.start}–{selectedTask.finish} min</strong> (dur {selectedTask.duration}m, release {selectedTask.release}m, target {selectedTask.target}m)
+              <div>
+                <strong>{friendlyTaskName(selectedTask.name)}</strong>
+                <div style={{ color: 'var(--text-secondary)', fontSize: '15px' }}>
+                  {selectedTask.required_units > 0
+                    ? `${selectedTask.required_units} × ${plainResourceName(selectedTask.sp, selectedTask.resource_type)}`
+                    : `Provider ${selectedTask.sp} cabin crew`}
+                  {' · '}
+                  <span className="time-col">
+                    {selectedTask.start}–{selectedTask.finish} min ({selectedTask.duration} min duration)
+                  </span>
                 </div>
               </div>
               <button type="button" className="btn btn-sm" onClick={() => setSelectedTask(null)}>
-                Close detail
+                Close
               </button>
             </div>
           )}
         </section>
       )}
+
+      {/* All Technical Jargon Strictly Inside Collapsed "Technical details" */}
+      <details className="disclosure">
+        <summary>
+          <span>Technical details</span>
+          <span className="panel-meta">Solver controls &amp; mathematical run metrics</span>
+        </summary>
+        <div className="disclosure-body" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '14px', alignItems: 'flex-end' }}>
+            {scheduleJobs.length > 0 && (
+              <div className="field-group">
+                <label htmlFor="tech-job-sel" className="field-label">Saved run (UUID)</label>
+                <select
+                  id="tech-job-sel"
+                  className="select select-sm"
+                  value={selectedJobId}
+                  onChange={(e) => setSelectedJobId(e.target.value)}
+                >
+                  {scheduleJobs.map((j) => (
+                    <option key={j.id} value={j.id}>
+                      {j.id} · {j.status}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="field-group">
+              <label htmlFor="tech-prof" className="field-label">Capacity profile</label>
+              <select
+                id="tech-prof"
+                className="select select-sm"
+                value={profile}
+                onChange={(e) => setProfile(e.target.value)}
+              >
+                {Object.entries(PROFILE_LABELS).map(([k, lbl]) => (
+                  <option key={k} value={k}>{lbl}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="field-group">
+              <label htmlFor="tech-mode" className="field-label">Solver mode</label>
+              <select
+                id="tech-mode"
+                className="select select-sm"
+                value={runCpsat ? 'cpsat' : 'greedy'}
+                onChange={(e) => setRunCpsat(e.target.value === 'cpsat')}
+              >
+                <option value="cpsat">Greedy baseline + CP-SAT</option>
+                <option value="greedy">Greedy only</option>
+              </select>
+            </div>
+
+            <div className="field-group">
+              <label htmlFor="tech-limit" className="field-label">CP-SAT time limit (s)</label>
+              <input
+                id="tech-limit"
+                type="number"
+                min={5}
+                max={60}
+                className="input input-sm"
+                style={{ width: '96px' }}
+                value={timeLimitSec}
+                onChange={(e) => setTimeLimitSec(Math.min(60, Math.max(5, Number(e.target.value) || 15)))}
+              />
+            </div>
+
+            <div className="field-group">
+              <label htmlFor="tech-buf" className="field-label">Target buffer (min)</label>
+              <input
+                id="tech-buf"
+                type="number"
+                min={0}
+                max={30}
+                className="input input-sm"
+                style={{ width: '96px' }}
+                value={targetBuffer}
+                onChange={(e) => setTargetBuffer(Math.min(30, Math.max(0, Number(e.target.value) || 0)))}
+              />
+            </div>
+
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={submitting || Boolean(activeRunningJob)}
+              onClick={() => void runSchedule(false)}
+            >
+              Run with custom solver parameters
+            </button>
+          </div>
+
+          {resultItem && kpis && (
+            <div style={{ fontSize: '14px', color: 'var(--text-secondary)', lineHeight: 1.7 }}>
+              <div>
+                Algorithm: <strong>{resultItem.selected_algorithm}</strong> · CP-SAT status:{' '}
+                <strong>{resultItem.solver_status}</strong> · Validation:{' '}
+                <strong>{resultItem.validation_passed ? 'Passed' : 'Failed'}</strong> · Runtime:{' '}
+                <span className="time-col">{resultItem.runtime_s.toFixed(2)}s</span>
+              </div>
+              <div>
+                Greedy tardiness: <strong>{greedyCand?.total_tardiness ?? '—'} min</strong> · CP-SAT
+                tardiness: <strong>{cpsatCand?.total_tardiness ?? '—'} min</strong> · Objective:{' '}
+                <strong>{resultItem.metrics.objective ?? '—'}</strong> · Best bound:{' '}
+                <strong>{resultItem.metrics.best_bound ?? '—'}</strong> · Critical path lower bound:{' '}
+                <strong>{kpis.total_lb_tardiness} min</strong>
+              </div>
+            </div>
+          )}
+        </div>
+      </details>
     </>
   );
 }

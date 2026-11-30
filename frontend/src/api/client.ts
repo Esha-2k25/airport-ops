@@ -1,6 +1,5 @@
 import type {
   AlertItem,
-  ComparisonRow,
   Disruption,
   HistoricalInsightsResponse,
   JobRecord,
@@ -16,41 +15,66 @@ import type {
 const REQUEST_TIMEOUT_MS = 20000;
 
 async function request<T>(path: string, init?: RequestInit, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(path, {
-      ...init,
-      signal: controller.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(init?.headers ?? {}),
-      },
-    });
-    if (!res.ok) {
-      let detail = `HTTP ${res.status}`;
-      try {
-        const body = await res.json();
-        if (body?.detail) detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail);
-      } catch {
-        const txt = await res.text().catch(() => '');
-        if (txt) detail = txt;
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const maxAttempts = method === 'GET' ? 2 : 1;
+  let lastErr: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const headers: Record<string, string> = { ...(init?.headers as Record<string, string> | undefined) };
+      if (init?.body !== undefined && !headers['Content-Type']) {
+        headers['Content-Type'] = 'application/json';
       }
-      throw new Error(detail);
+
+      const res = await fetch(path, {
+        ...init,
+        signal: controller.signal,
+        headers,
+      });
+
+      if (!res.ok) {
+        if ((res.status === 502 || res.status === 503) && attempt < maxAttempts) {
+          await new Promise((r) => window.setTimeout(r, 450));
+          continue;
+        }
+        let detail = `HTTP ${res.status}`;
+        try {
+          const body = await res.json();
+          if (body?.detail) {
+            detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail);
+          }
+        } catch {
+          const txt = await res.text().catch(() => '');
+          if (txt) detail = txt;
+        }
+        throw new Error(detail);
+      }
+
+      return (await res.json()) as T;
+    } catch (err) {
+      lastErr = err;
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        lastErr = new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
+        break;
+      }
+      if (attempt < maxAttempts) {
+        await new Promise((r) => window.setTimeout(r, 450));
+        continue;
+      }
+    } finally {
+      window.clearTimeout(timer);
     }
-    return (await res.json()) as T;
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
-    }
-    throw err;
-  } finally {
-    window.clearTimeout(timer);
   }
+
+  throw lastErr instanceof Error ? lastErr : new Error('Network request failed');
 }
 
 export const api = {
-  // Scenarios & source data
+  ensureDemoScenario: () =>
+    request<Scenario & { created: boolean }>('/api/operations/scenarios/ensure-demo', { method: 'POST' }, 30000),
+
   listScenarios: () => request<{ scenarios: Scenario[] }>('/api/operations/scenarios'),
 
   importScenario: (payload: {
@@ -93,7 +117,6 @@ export const api = {
       { method: 'PUT', body: JSON.stringify(payload) }
     ),
 
-  // Disruptions
   listDisruptions: (scenarioId: string) =>
     request<{ scenario_id: string; disruptions: Disruption[] }>(
       `/api/operations/scenarios/${scenarioId}/disruptions`
@@ -108,7 +131,6 @@ export const api = {
       { method: 'POST', body: JSON.stringify(payload) }
     ),
 
-  // Jobs
   submitJob: (payload: Record<string, unknown>) =>
     request<{ job_id: string; scenario_id: string; job_type: string; queue_name: string; status: string }>(
       '/api/operations/jobs',
@@ -130,20 +152,9 @@ export const api = {
       `/api/operations/jobs/${jobId}/results?include_intervals=${includeIntervals ? 'true' : 'false'}`
     ),
 
-  // Analytics & Notifications
   getOverview: (scenarioId?: string) => {
     const q = scenarioId ? `?scenario_id=${scenarioId}` : '';
     return request<OverviewResponse>(`/api/analytics/overview${q}`);
-  },
-
-  compareJobs: (scenarioId: string, jobIds?: string[]) => {
-    const params = new URLSearchParams({ scenario_id: scenarioId });
-    if (jobIds) {
-      jobIds.forEach((id) => params.append('job_ids', id));
-    }
-    return request<{ count: number; comparisons: ComparisonRow[] }>(
-      `/api/analytics/compare?${params.toString()}`
-    );
   },
 
   listAlerts: (scenarioId?: string) => {

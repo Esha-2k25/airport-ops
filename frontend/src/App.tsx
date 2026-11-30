@@ -1,14 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from './api/client';
 import { Shell } from './components/Shell';
-import { DisruptionsPage } from './pages/DisruptionsPage';
-import { InsightsPage } from './pages/InsightsPage';
-import { MonitorPage } from './pages/MonitorPage';
 import { OverviewPage } from './pages/OverviewPage';
-import { ResourcesPage } from './pages/ResourcesPage';
-import { RiskPage } from './pages/RiskPage';
 import { SchedulePage } from './pages/SchedulePage';
 import type { AlertItem, JobRecord, Scenario, SectionId } from './types/api';
+import { formatUserError } from './utils/plainText';
+
+const ACTIVE_SCENARIO_STORAGE_KEY = 'airportops_active_scenario_id';
 
 export function App() {
   const [section, setSection] = useState<SectionId>('overview');
@@ -17,122 +15,189 @@ export function App() {
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [submittingType, setSubmittingType] = useState<string | null>(null);
 
-  const loadScenarios = useCallback(async (preferredId?: string) => {
+  const selectScenario = useCallback((id: string) => {
+    setActiveScenarioId(id);
+    try {
+      window.localStorage.setItem(ACTIVE_SCENARIO_STORAGE_KEY, id);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const loadScenarios = useCallback(async () => {
     try {
       const resp = await api.listScenarios();
-      setScenarios(resp.scenarios);
+      let list = resp.scenarios;
+      let demo = list.find((s) => s.name === 'Airport Operations Demo' && s.version === 1);
+      if (!demo) {
+        const ensured = await api.ensureDemoScenario();
+        const refreshed = await api.listScenarios();
+        list = refreshed.scenarios;
+        demo = list.find((s) => s.id === ensured.id) ?? list[0];
+      }
+      setScenarios(list);
       setBootError(null);
-      if (preferredId) {
-        setActiveScenarioId(preferredId);
-      } else if (resp.scenarios.length > 0 && !resp.scenarios.some((s) => s.id === activeScenarioId)) {
-        setActiveScenarioId(resp.scenarios[0].id);
+
+      let stored = '';
+      try {
+        stored = window.localStorage.getItem(ACTIVE_SCENARIO_STORAGE_KEY) ?? '';
+      } catch {
+        stored = '';
+      }
+      if (stored && list.some((s) => s.id === stored)) {
+        setActiveScenarioId(stored);
+      } else if (demo) {
+        selectScenario(demo.id);
+      } else if (list.length > 0) {
+        selectScenario(list[0].id);
       }
     } catch (err) {
-      setBootError(err instanceof Error ? err.message : 'Unable to connect to Operations API');
+      setBootError(err instanceof Error ? err.message : 'Network error');
     }
-  }, [activeScenarioId]);
+  }, [selectScenario]);
 
-  const loadSystemFeed = useCallback(async (scenarioId?: string) => {
+  const loadSystemFeed = useCallback(async (scenarioId: string) => {
+    if (!scenarioId) return;
     try {
       const [jResp, aResp] = await Promise.all([
-        api.listJobs(scenarioId || undefined),
-        api.listAlerts(scenarioId || undefined),
+        api.listJobs(scenarioId),
+        api.listAlerts(scenarioId),
       ]);
       setJobs(jResp.jobs);
       setAlerts(aResp.alerts);
     } catch {
-      // Errors surfaced in active section views
+      // Page sections handle explicit fetch errors
     }
   }, []);
 
   useEffect(() => {
     void loadScenarios();
-  }, []);
+  }, [loadScenarios]);
 
   useEffect(() => {
-    void loadSystemFeed(activeScenarioId || undefined);
+    if (activeScenarioId) {
+      void loadSystemFeed(activeScenarioId);
+    }
   }, [activeScenarioId, loadSystemFeed]);
 
-  // Keep job/alert counts fresh while any job is queued/running
   const activeJobsCount = jobs.filter((j) => j.status === 'queued' || j.status === 'running').length;
   useEffect(() => {
-    if (activeJobsCount === 0) return;
+    if (!activeScenarioId || activeJobsCount === 0) return;
     const id = window.setInterval(() => {
-      void loadSystemFeed(activeScenarioId || undefined);
-    }, 2000);
+      void loadSystemFeed(activeScenarioId);
+    }, 1500);
     return () => window.clearInterval(id);
   }, [activeJobsCount, activeScenarioId, loadSystemFeed]);
 
+  const submitScenarioJob = useCallback(
+    async (payload: Record<string, unknown>): Promise<string | null> => {
+      const jobType = String(payload.job_type ?? 'job');
+      setSubmittingType(jobType);
+      try {
+        const res = await api.submitJob(payload);
+        if (activeScenarioId) {
+          await loadSystemFeed(activeScenarioId);
+        }
+        return res.job_id;
+      } finally {
+        setSubmittingType(null);
+      }
+    },
+    [activeScenarioId, loadSystemFeed]
+  );
+
+  const runDefaultQuickJob = useCallback(
+    async (jobType: 'schedule' | 'bottleneck' | 'risk_simulation') => {
+      if (!activeScenarioId) return null;
+      if (jobType === 'schedule') {
+        return submitScenarioJob({
+          scenario_id: activeScenarioId,
+          job_type: 'schedule',
+          profile: 'default',
+          capacity_overrides: {},
+          target_buffer: 0,
+          time_limit_sec: 15.0,
+          run_cpsat: true,
+        });
+      }
+      if (jobType === 'bottleneck') {
+        return submitScenarioJob({
+          scenario_id: activeScenarioId,
+          job_type: 'bottleneck',
+          profile: 'default',
+          capacity_overrides: {},
+          target_buffer: 0,
+        });
+      }
+      return submitScenarioJob({
+        scenario_id: activeScenarioId,
+        job_type: 'risk_simulation',
+        profile: 'default',
+        capacity_overrides: {},
+        target_buffer: 0,
+        uncertainty_level: 'medium',
+        n_runs: 500,
+        seed: 42,
+        batch_key: `medium_s42_500_${Date.now()}`,
+      });
+    },
+    [activeScenarioId, submitScenarioJob]
+  );
+
   const activeScenario = scenarios.find((s) => s.id === activeScenarioId) ?? null;
   const unackedAlertsCount = alerts.filter((a) => !a.acknowledged).length;
+  const formattedBootError = bootError ? formatUserError(bootError) : null;
 
   return (
     <Shell
       activeSection={section}
       onSelectSection={setSection}
-      scenarios={scenarios}
-      activeScenarioId={activeScenarioId}
-      onSelectScenario={setActiveScenarioId}
+      activeScenario={activeScenario}
       activeJobsCount={activeJobsCount}
       unackedAlertsCount={unackedAlertsCount}
     >
-      {bootError && (
-        <div className="notice danger" role="alert">
-          <span>Backend connection notice: {bootError}</span>
+      {formattedBootError && (
+        <div className="error-card" role="alert">
+          <strong>What happened: {formattedBootError.whatHappened}</strong>
+          <span>Why: {formattedBootError.why}</span>
+          <span>What to do: {formattedBootError.whatToDo}</span>
         </div>
       )}
 
       {section === 'overview' && (
         <OverviewPage
-          scenarios={scenarios}
           activeScenario={activeScenario}
-          onScenarioImported={async (id) => {
-            await loadScenarios(id);
-            await loadSystemFeed(id);
-          }}
+          jobs={jobs}
+          alerts={alerts}
+          onRunDefaultJob={runDefaultQuickJob}
+          submittingType={submittingType}
           onNavigate={setSection}
         />
       )}
 
-      {section === 'schedule' && (
+      {section === 'plan' && (
         <SchedulePage
           activeScenario={activeScenario}
-          onJobUpdated={() => void loadSystemFeed(activeScenarioId || undefined)}
-        />
-      )}
-
-      {section === 'resources' && (
-        <ResourcesPage
-          activeScenario={activeScenario}
-          onScenarioConfigSaved={() => loadScenarios(activeScenarioId)}
-          onJobUpdated={() => void loadSystemFeed(activeScenarioId || undefined)}
-        />
-      )}
-
-      {section === 'disruptions' && (
-        <DisruptionsPage
-          activeScenario={activeScenario}
-          onJobUpdated={() => void loadSystemFeed(activeScenarioId || undefined)}
-        />
-      )}
-
-      {section === 'risk' && (
-        <RiskPage
-          activeScenario={activeScenario}
-          onJobUpdated={() => void loadSystemFeed(activeScenarioId || undefined)}
-        />
-      )}
-
-      {section === 'insights' && <InsightsPage />}
-
-      {section === 'monitor' && (
-        <MonitorPage
-          activeScenario={activeScenario}
           jobs={jobs}
-          alerts={alerts}
-          onRefresh={() => loadSystemFeed(activeScenarioId || undefined)}
+          onSubmitJob={submitScenarioJob}
         />
+      )}
+
+      {section !== 'overview' && section !== 'plan' && (
+        <section className="panel">
+          <h1 className="page-title" style={{ marginBottom: '8px' }}>
+            {section === 'aircraft' && 'Aircraft'}
+            {section === 'whatif' && 'What-if'}
+            {section === 'risk' && 'Delay risk'}
+            {section === 'activity' && 'Activity'}
+            {section === 'how-it-works' && 'How this works'}
+          </h1>
+          <p style={{ margin: 0, color: 'var(--text-secondary)' }}>
+            This section will be updated after you approve Overview and Plan.
+          </p>
+        </section>
       )}
     </Shell>
   );

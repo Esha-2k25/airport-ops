@@ -1,39 +1,39 @@
 :root {
-  --bg-canvas: #0E1319;
-  --bg-rail: #0A0E13;
-  --bg-surface: #171F28;
-  --bg-elevated: #1E2834;
-  --bg-hover: #232F3D;
-  --border-hairline: #283440;
-  --border-subtle: rgba(232, 238, 245, 0.08);
-  --border-strong: #374756;
+  --bg-canvas: #F5F7FA;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #EDF2F7;
+  --bg-hover: #E5ECF4;
 
-  --text-primary: #E8EEF5;
-  --text-secondary: #9AA8B8;
-  --text-muted: #8393A7;
+  --bg-nav: #172C42;
+  --bg-nav-hover: #1F3B58;
+  --bg-nav-active: #26476A;
+  --text-on-nav: #F4F7FB;
+  --text-on-nav-muted: #A9BDD3;
 
-  --accent: #77D6C5;
-  --accent-dim: rgba(119, 214, 197, 0.14);
-  --accent-ink: #0A1415;
+  --border-hairline: #D7E0EA;
+  --border-subtle: #E7EDF4;
+  --border-strong: #B8C6D6;
 
-  --warn: #E8B45D;
-  --warn-dim: rgba(232, 180, 93, 0.14);
+  --text-primary: #132334;
+  --text-secondary: #41556B;
+  --text-muted: #5F7388;
 
-  --danger: #E06C75;
-  --danger-dim: rgba(224, 108, 117, 0.14);
+  /* Single primary accent (navy) */
+  --accent: #172C42;
+  --accent-hover: #1F3B58;
+  --accent-soft: #E9F0F7;
+  --accent-ink: #FFFFFF;
 
-  --ok: #5EC28D;
-  --ok-dim: rgba(94, 194, 141, 0.14);
+  /* Errors only */
+  --danger: #A62B36;
+  --danger-dim: #FDF0F1;
+  --danger-border: #EAC2C6;
 
-  /* Operation categories (resource types 0..7) */
-  --op-0: #6B8CAE;
-  --op-1: #5DA9E9;
-  --op-2: #77D6C5;
-  --op-3: #E8B45D;
-  --op-4: #D97A54;
-  --op-5: #6CC4A1;
-  --op-6: #9C89B8;
-  --op-7: #E06C75;
+  /* Timeline task groups (strictly 4 colors max) */
+  --tl-passengers: #4B6B8A;
+  --tl-servicing: #2A7B76;
+  --tl-fuel: #B97214;
+  --tl-pushback: #172C42;
 
   --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -42,7 +42,8 @@
   --radius-sm: 6px;
   --radius-md: 8px;
 
+  --shadow-subtle: 0 1px 2px rgba(19, 35, 52, 0.05);
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --rail-width: 232px;
-  --topbar-height: 56px;
+  --rail-width: 244px;
+  --topbar-height: 60px;
 }

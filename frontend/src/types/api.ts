@@ -1,11 +1,11 @@
 export type SectionId =
   | 'overview'
-  | 'schedule'
-  | 'resources'
-  | 'disruptions'
+  | 'aircraft'
+  | 'plan'
+  | 'whatif'
   | 'risk'
-  | 'insights'
-  | 'monitor';
+  | 'activity'
+  | 'how-it-works';
 
 export interface ScenarioConfig {
   profile: string;
@@ -39,6 +39,7 @@ export interface Scenario {
   metadata_json: {
     summary: ScenarioSummaryCounts;
     critical_path: CriticalPathSummary;
+    is_demo?: boolean;
   };
   created_at: string;
 }
@@ -284,26 +285,6 @@ export interface OverviewResponse {
   };
   latest_results: Record<string, any>;
   alert_counts: Record<string, number>;
-}
-
-export interface ComparisonRow {
-  job_id: string;
-  scenario_id: string;
-  job_type: JobType;
-  profile: string | null;
-  method: string;
-  batch_key: string;
-  solver_status: string;
-  selected_algorithm: string | null;
-  runtime_s: number;
-  validation_passed: boolean;
-  total_orig_tardiness: number | null;
-  total_adjusted_tardiness: number | null;
-  num_late: number | null;
-  candidates: { greedy?: CandidateSummary; cpsat?: CandidateSummary | null } | null;
-  risk_mean_prob_late: number | null;
-  risk_total_mean_tardiness: number | null;
-  risk_additional_tardiness_vs_nominal: number | null;
 }
 
 export interface HistoricalInsightsResponse {

@@ -1,4 +1,15 @@
 export const RESOURCE_TYPE_LABELS: Record<number, string> = {
+  0: 'Cabin / passenger crew',
+  1: 'Baggage loader',
+  2: 'Cabin cleaning crew',
+  3: 'Catering truck',
+  4: 'Fuel vehicle',
+  5: 'Potable water truck',
+  6: 'Toilet service truck',
+  7: 'Push-back tractor',
+};
+
+export const SHORT_RESOURCE_LABELS: Record<number, string> = {
   0: 'No equipment',
   1: 'Baggage',
   2: 'Cleaning',
@@ -7,6 +18,20 @@ export const RESOURCE_TYPE_LABELS: Record<number, string> = {
   5: 'Water',
   6: 'Toilet',
   7: 'Push-back',
+};
+
+export const PROFILE_LABELS: Record<string, string> = {
+  default: 'Normal equipment availability',
+  tight: 'Limited equipment availability',
+  loose: 'Additional equipment availability',
+  shortage: 'Fuel equipment shortage (Provider 2)',
+};
+
+export const JOB_TYPE_TITLES: Record<string, string> = {
+  schedule: 'Servicing schedule completed',
+  bottleneck: 'Equipment analysis completed',
+  recovery: 'Disruption recovery completed',
+  risk_simulation: 'Delay risk analysis completed',
 };
 
 export const RESOURCE_COLORS: Record<number, string> = {
@@ -33,6 +58,10 @@ export const DEFAULT_POOL_CAPACITY: Record<number, number> = {
   7: 2,
 };
 
+export function aircraftLabel(taId: number): string {
+  return `Aircraft ${String(taId).padStart(2, '0')}`;
+}
+
 export function formatMinutes(m: number | null | undefined): string {
   if (m === null || m === undefined || Number.isNaN(m)) return '—';
   return `${m} min`;
@@ -40,7 +69,7 @@ export function formatMinutes(m: number | null | undefined): string {
 
 export function formatRelTime(m: number | null | undefined): string {
   if (m === null || m === undefined || Number.isNaN(m)) return '—';
-  return `T+${m}m`;
+  return `${m} min`;
 }
 
 export function formatTimestamp(iso: string | null | undefined): string {

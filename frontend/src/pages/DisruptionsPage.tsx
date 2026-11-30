@@ -1,110 +1,161 @@
-import { useEffect, useState } from 'react';
-import { AlertCircle, Play, ShieldAlert } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { AlertCircle, Info, Play, ShieldAlert } from 'lucide-react';
 import { api } from '../api/client';
-import { useJobPoller } from '../hooks/useJobPoller';
 import type {
-  Disruption,
   JobRecord,
   JobResultsResponse,
   Scenario,
   ScheduleKPIs,
+  TaskRow,
+  TurnaroundRow,
 } from '../types/api';
-import { statusTagClass } from '../utils/domain';
+import { aircraftLabel, PROFILE_LABELS, statusTagClass } from '../utils/domain';
 
 interface DisruptionsPageProps {
   activeScenario: Scenario | null;
-  onJobUpdated: () => void;
+  jobs: JobRecord[];
+  onSubmitJob: (payload: Record<string, unknown>) => Promise<string | null>;
 }
 
-export function DisruptionsPage({ activeScenario, onJobUpdated }: DisruptionsPageProps) {
-  const [disruptions, setDisruptions] = useState<Disruption[]>([]);
-  const [recoveryJobs, setRecoveryJobs] = useState<JobRecord[]>([]);
-  const [baselineJobs, setBaselineJobs] = useState<JobRecord[]>([]);
+export function DisruptionsPage({ activeScenario, jobs, onSubmitJob }: DisruptionsPageProps) {
+  const recoveryJobs = useMemo(() => jobs.filter((j) => j.job_type === 'recovery'), [jobs]);
+  const baselineJobs = useMemo(
+    () => jobs.filter((j) => j.job_type === 'schedule' && j.status === 'succeeded'),
+    [jobs]
+  );
+
+  const [turnarounds, setTurnarounds] = useState<TurnaroundRow[]>([]);
+  const [tasks, setTasks] = useState<TaskRow[]>([]);
+
+  // Guided workflow state
+  const [dType, setDType] = useState<'fuel_shortage' | 'longer_task' | 'delayed_arrival'>('fuel_shortage');
+  const [provider, setProvider] = useState(2);
+  const [remainingFuelCap, setRemainingFuelCap] = useState(1);
+
+  const [selectedTaId, setSelectedTaId] = useState<number>(1);
+  const [selectedTaskId, setSelectedTaskId] = useState<number>(5);
+  const [extraDuration, setExtraDuration] = useState(10);
+  const [delayMinutes, setDelayMinutes] = useState(20);
+
+  // Advanced what-if buffer (default 0)
+  const [targetBuffer, setTargetBuffer] = useState(0);
+  const [timeLimitSec, setTimeLimitSec] = useState(15);
 
   const [selectedRecJobId, setSelectedRecJobId] = useState('');
   const [selectedBaseJobId, setSelectedBaseJobId] = useState('');
   const [recResult, setRecResult] = useState<JobResultsResponse | null>(null);
+  const [recJobSnap, setRecJobSnap] = useState<JobRecord | null>(null);
   const [baseResult, setBaseResult] = useState<JobResultsResponse | null>(null);
+  const [baseJobSnap, setBaseJobSnap] = useState<JobRecord | null>(null);
 
-  // Disruption builder form
-  const [dType, setDType] = useState<'fuel_shortage' | 'longer_task' | 'delayed_arrival'>('fuel_shortage');
-  const [dName, setDName] = useState('SP2 fuel equipment outage');
-  const [provider, setProvider] = useState(2);
-  const [newFuelCap, setNewFuelCap] = useState(1);
-  const [taskId, setTaskId] = useState(5);
-  const [extraDuration, setExtraDuration] = useState(10);
-  const [turnaroundId, setTurnaroundId] = useState(65);
-  const [delayMinutes, setDelayMinutes] = useState(20);
-  const [targetBuffer, setTargetBuffer] = useState(0);
-  const [timeLimitSec, setTimeLimitSec] = useState(15);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadAll = async (scenarioId: string, preferredRecId?: string) => {
-    const [dResp, jResp] = await Promise.all([
-      api.listDisruptions(scenarioId),
-      api.listJobs(scenarioId),
-    ]);
-    setDisruptions(dResp.disruptions);
-    const recs = jResp.jobs.filter((j) => j.job_type === 'recovery');
-    const bases = jResp.jobs.filter((j) => j.job_type === 'schedule' && j.status === 'succeeded');
-    setRecoveryJobs(recs);
-    setBaselineJobs(bases);
-    if (preferredRecId) {
-      setSelectedRecJobId(preferredRecId);
-    } else if (recs.length > 0 && !recs.some((j) => j.id === selectedRecJobId)) {
-      const okRec = recs.find((j) => j.status === 'succeeded') ?? recs[0];
-      setSelectedRecJobId(okRec.id);
-    } else if (recs.length === 0) {
-      setSelectedRecJobId('');
-      setRecResult(null);
-    }
-    if (bases.length > 0 && !bases.some((j) => j.id === selectedBaseJobId)) {
-      setSelectedBaseJobId(bases[0].id);
-    }
-  };
-
-  const poller = useJobPoller({
-    onComplete: async (finished) => {
-      onJobUpdated();
-      if (activeScenario) {
-        await loadAll(activeScenario.id, finished.id);
-      }
-    },
-  });
+  const activeRunningJob = recoveryJobs.find((j) => j.status === 'queued' || j.status === 'running') ?? null;
 
   useEffect(() => {
-    if (activeScenario) {
-      void loadAll(activeScenario.id);
-    }
-  }, [activeScenario?.id]);
-
-  useEffect(() => {
-    if (!selectedRecJobId) {
-      setRecResult(null);
-      return;
-    }
+    if (!activeScenario) return;
     let cancelled = false;
-    api.getJobResults(selectedRecJobId, false).then((r) => {
-      if (!cancelled) setRecResult(r);
-    }).catch(() => {
-      if (!cancelled) setRecResult(null);
-    });
+    Promise.all([api.getTurnarounds(activeScenario.id), api.getTasks(activeScenario.id)])
+      .then(([taR, tR]) => {
+        if (cancelled) return;
+        setTurnarounds(taR.turnarounds);
+        setTasks(tR.tasks);
+        if (taR.turnarounds.length > 0) {
+          const firstTa = taR.turnarounds[0].turnaround_id;
+          setSelectedTaId(firstTa);
+          const taTasks = tR.tasks.filter((t) => t.turnaround_id === firstTa);
+          if (taTasks.length > 0) {
+            const fuel = taTasks.find((t) => t.operation_name.toLowerCase().includes('fuel'));
+            setSelectedTaskId(fuel ? fuel.op_id : taTasks[0].op_id);
+          }
+        }
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [selectedRecJobId]);
+  }, [activeScenario?.id]);
+
+  // Keep latest recovery & baseline jobs selected automatically
+  useEffect(() => {
+    const succeededRec = recoveryJobs.filter((j) => j.status === 'succeeded');
+    if (recoveryJobs.length === 0) {
+      setSelectedRecJobId('');
+      setRecResult(null);
+    } else if (!recoveryJobs.some((j) => j.id === selectedRecJobId)) {
+      setSelectedRecJobId((succeededRec[0] ?? recoveryJobs[0]).id);
+    } else if (succeededRec.length > 0) {
+      const cur = recoveryJobs.find((j) => j.id === selectedRecJobId);
+      if (cur && cur.status !== 'succeeded' && cur.status !== 'failed') {
+        // stay on current while it finishes
+      }
+    }
+  }, [recoveryJobs, selectedRecJobId]);
+
+  useEffect(() => {
+    if (baselineJobs.length === 0) {
+      setSelectedBaseJobId('');
+      setBaseResult(null);
+    } else if (!baselineJobs.some((j) => j.id === selectedBaseJobId)) {
+      setSelectedBaseJobId(baselineJobs[0].id);
+    }
+  }, [baselineJobs, selectedBaseJobId]);
+
+  const tasksForSelectedTa = useMemo(
+    () => tasks.filter((t) => t.turnaround_id === selectedTaId).sort((a, b) => a.op_id - b.op_id),
+    [tasks, selectedTaId]
+  );
+
+  useEffect(() => {
+    if (tasksForSelectedTa.length > 0 && !tasksForSelectedTa.some((t) => t.op_id === selectedTaskId)) {
+      const fuel = tasksForSelectedTa.find((t) => t.operation_name.toLowerCase().includes('fuel'));
+      setSelectedTaskId(fuel ? fuel.op_id : tasksForSelectedTa[0].op_id);
+    }
+  }, [tasksForSelectedTa, selectedTaskId]);
+
+  const selectedRecStatus = recoveryJobs.find((j) => j.id === selectedRecJobId)?.status;
+  useEffect(() => {
+    if (!selectedRecJobId || selectedRecStatus === 'queued' || selectedRecStatus === 'running') return;
+    let cancelled = false;
+    Promise.all([api.getJobResults(selectedRecJobId, false), api.getJob(selectedRecJobId)])
+      .then(([r, j]) => {
+        if (!cancelled) {
+          setRecResult(r);
+          setRecJobSnap(j);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setRecResult(null);
+          setRecJobSnap(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedRecJobId, selectedRecStatus]);
 
   useEffect(() => {
     if (!selectedBaseJobId) {
       setBaseResult(null);
+      setBaseJobSnap(null);
       return;
     }
     let cancelled = false;
-    api.getJobResults(selectedBaseJobId, false).then((r) => {
-      if (!cancelled) setBaseResult(r);
-    }).catch(() => {
-      if (!cancelled) setBaseResult(null);
-    });
+    Promise.all([api.getJobResults(selectedBaseJobId, false), api.getJob(selectedBaseJobId)])
+      .then(([r, j]) => {
+        if (!cancelled) {
+          setBaseResult(r);
+          setBaseJobSnap(j);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setBaseResult(null);
+          setBaseJobSnap(null);
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -113,47 +164,66 @@ export function DisruptionsPage({ activeScenario, onJobUpdated }: DisruptionsPag
   if (!activeScenario) {
     return (
       <div className="empty-state">
-        <strong>No scenario loaded</strong>
-        <span>Import a scenario on Operations overview first.</span>
+        <strong>Loading disruption workspace...</strong>
       </div>
     );
   }
 
-  const buildParams = (): Record<string, number> => {
-    if (dType === 'fuel_shortage') return { provider, new_capacity: newFuelCap };
-    if (dType === 'longer_task') return { task_id: taskId, extra_duration: extraDuration };
-    return { turnaround_id: turnaroundId, delay_minutes: delayMinutes };
-  };
-
-  const handleRunRecovery = async (existingDisruptionId?: string) => {
-    if (poller.busy) return;
+  const handleCalculateRecovery = async () => {
+    if (submitting || activeRunningJob) return;
+    setSubmitting(true);
     setError(null);
     try {
-      let disId = existingDisruptionId;
-      if (!disId) {
-        const created = await api.createDisruption(activeScenario.id, {
-          name: dName.trim() || `${dType} test`,
-          disruption_type: dType,
-          parameters: buildParams(),
-        });
-        disId = created.disruption_id;
+      let name = '';
+      let parameters: Record<string, number> = {};
+      if (dType === 'fuel_shortage') {
+        name = `Provider ${provider} fuel shortage (${remainingFuelCap} available)`;
+        parameters = { provider, new_capacity: remainingFuelCap };
+      } else if (dType === 'longer_task') {
+        const chosenTask = tasks.find((t) => t.op_id === selectedTaskId);
+        name = `${aircraftLabel(selectedTaId)} ${chosenTask?.operation_name ?? 'task'} +${extraDuration} min`;
+        parameters = { task_id: selectedTaskId, extra_duration: extraDuration };
+      } else {
+        name = `${aircraftLabel(selectedTaId)} arrival delayed +${delayMinutes} min`;
+        parameters = { turnaround_id: selectedTaId, delay_minutes: delayMinutes };
       }
-      await poller.submit({
+
+      const created = await api.createDisruption(activeScenario.id, {
+        name,
+        disruption_type: dType,
+        parameters,
+      });
+
+      const jobId = await onSubmitJob({
         scenario_id: activeScenario.id,
         job_type: 'recovery',
-        disruption_id: disId,
+        profile: 'default',
+        capacity_overrides: {},
+        disruption_id: created.disruption_id,
         target_buffer: targetBuffer,
         time_limit_sec: timeLimitSec,
       });
-      onJobUpdated();
+      if (jobId) setSelectedRecJobId(jobId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to submit recovery job');
+      setError(err instanceof Error ? err.message : 'Unable to submit disruption recovery');
+    } finally {
+      setSubmitting(false);
     }
   };
 
+  const selectedRecJob = recoveryJobs.find((j) => j.id === selectedRecJobId) ?? null;
   const recItem = recResult?.results?.[0];
   const recKpis: ScheduleKPIs | undefined = recItem?.metrics?.kpis;
   const baseKpis: ScheduleKPIs | undefined = baseResult?.results?.[0]?.metrics?.kpis;
+
+  const baseProfile = baseJobSnap?.input_snapshot?.profile ?? 'default';
+  const recProfile = recJobSnap?.input_snapshot?.profile ?? 'default';
+  const baseBuf = baseJobSnap?.input_snapshot?.target_buffer ?? 0;
+  const recBuf = recJobSnap?.input_snapshot?.target_buffer ?? 0;
+  const comparableBaseline = Boolean(baseKpis && baseProfile === recProfile && baseBuf === recBuf);
+
+  const greedyRecDelay = recItem?.metrics?.candidates?.greedy?.total_tardiness as number | undefined;
+  const optimizedRecDelay = recKpis?.total_orig_tardiness;
 
   const baseMap = new Map(baseKpis?.per_pushback?.map((p) => [p.ta_id, p]) ?? []);
   const recRows = recKpis?.per_pushback ?? [];
@@ -162,396 +232,395 @@ export function DisruptionsPage({ activeScenario, onJobUpdated }: DisruptionsPag
     <>
       <div className="page-header">
         <div>
-          <h1 className="page-title">Disruption & what-if analysis</h1>
+          <h1 className="page-title">Handle Disruptions</h1>
           <p className="page-subtitle">
-            Test pre-start replanning under equipment shortages, extended task durations, delayed arrivals, and optional target-time buffers.
+            Report an operational disruption in plain steps and calculate a revised servicing plan before ground activities start.
           </p>
         </div>
       </div>
 
       <div className="notice warn">
-        <ShieldAlert size={16} strokeWidth={1.5} />
+        <ShieldAlert size={16} strokeWidth={1.5} style={{ flexShrink: 0, marginTop: '2px' }} />
         <span>
-          <strong>Pre-start replanning only:</strong> mid-operation frozen-task recovery remains pending. Planning recommendations only — this tool does not authorize changes to official SOBT/TOBT flight schedules or aircraft movements. Extending a target buffer never shortens ground task execution.
+          <strong>Pre-start replanning only:</strong> live mid-operation recovery with frozen tasks is pending for a later release. Outputs are advisory planning recommendations and do not authorize changes to official flight schedules or aircraft movements.
         </span>
       </div>
 
-      {(error || poller.error) && (
+      {error && (
         <div className="notice danger" role="alert">
           <AlertCircle size={16} strokeWidth={1.5} />
-          <span>{error ?? poller.error}</span>
+          <span>{error}</span>
         </div>
       )}
 
-      {/* Scenario Builder */}
+      {selectedRecJob?.status === 'failed' && (
+        <div className="notice danger" role="alert">
+          <AlertCircle size={16} strokeWidth={1.5} />
+          <span>
+            <strong>Disruption cannot be scheduled:</strong> {selectedRecJob.error_message ?? 'Insufficient remaining equipment capacity to service all required tasks.'}
+          </span>
+        </div>
+      )}
+
+      {/* Guided 2-Step Disruption Form */}
       <section className="panel">
         <div className="panel-header">
-          <h2 className="panel-title">Create disruption & run pre-start recovery</h2>
-          <span className="panel-meta">Compares greedy vs CP-SAT under identical disrupted inputs</span>
+          <h2 className="panel-title">Step 1: What happened?</h2>
         </div>
 
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'flex-end' }}>
-          <div className="field-group">
-            <label htmlFor="dis-type" className="field-label">Disruption type</label>
-            <select
-              id="dis-type"
-              className="select select-sm"
-              value={dType}
-              onChange={(e) => {
-                const t = e.target.value as typeof dType;
-                setDType(t);
-                if (t === 'fuel_shortage') setDName('SP2 fuel equipment outage');
-                if (t === 'longer_task') setDName('Extended fuelling task');
-                if (t === 'delayed_arrival') setDName('Delayed turnaround arrival');
-              }}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px', marginBottom: '16px' }}>
+          {[
+            { id: 'fuel_shortage', title: 'Equipment breakdown or shortage', desc: 'A service provider has fewer fuel vehicles available' },
+            { id: 'longer_task', title: 'Servicing activity takes longer', desc: 'A specific task on an aircraft needs extra minutes' },
+            { id: 'delayed_arrival', title: 'Aircraft arrives late', desc: 'An incoming flight arrives later than planned' },
+          ].map((opt) => {
+            const active = dType === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setDType(opt.id as typeof dType)}
+                style={{
+                  padding: '12px 14px',
+                  borderRadius: 'var(--radius-sm)',
+                  border: active ? '2px solid var(--bg-nav)' : '1px solid var(--border-hairline)',
+                  background: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                }}
+              >
+                <div style={{ fontWeight: 600, fontSize: '13.5px', color: 'var(--text-primary)' }}>{opt.title}</div>
+                <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '2px' }}>{opt.desc}</div>
+              </button>
+            );
+          })}
+        </div>
+
+        <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: '14px' }}>
+          <h3 style={{ margin: '0 0 10px 0', fontSize: '14px', fontWeight: 600 }}>Step 2: Enter disruption details</h3>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'flex-end' }}>
+            {dType === 'fuel_shortage' && (
+              <>
+                <div className="field-group">
+                  <label htmlFor="dis-sp-sel" className="field-label">Affected ground service provider</label>
+                  <select
+                    id="dis-sp-sel"
+                    className="select select-sm"
+                    value={provider}
+                    onChange={(e) => setProvider(Number(e.target.value))}
+                  >
+                    {[1, 2, 3, 4, 5].map((sp) => (
+                      <option key={sp} value={sp}>Provider {sp} (normal: 2 fuel vehicles)</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field-group">
+                  <label htmlFor="dis-fuel-rem" className="field-label">Available fuel vehicles</label>
+                  <select
+                    id="dis-fuel-rem"
+                    className="select select-sm"
+                    value={remainingFuelCap}
+                    onChange={(e) => setRemainingFuelCap(Number(e.target.value))}
+                  >
+                    <option value={1}>1 vehicle remaining (1 unavailable)</option>
+                    <option value={0}>0 vehicles remaining (complete outage)</option>
+                  </select>
+                </div>
+              </>
+            )}
+
+            {dType === 'longer_task' && (
+              <>
+                <div className="field-group">
+                  <label htmlFor="dis-ac-sel" className="field-label">Affected aircraft</label>
+                  <select
+                    id="dis-ac-sel"
+                    className="select select-sm"
+                    value={selectedTaId}
+                    onChange={(e) => setSelectedTaId(Number(e.target.value))}
+                  >
+                    {turnarounds.map((t) => (
+                      <option key={t.turnaround_id} value={t.turnaround_id}>
+                        {aircraftLabel(t.turnaround_id)} (Stand {t.stand_id})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field-group">
+                  <label htmlFor="dis-svc-sel" className="field-label">Servicing activity</label>
+                  <select
+                    id="dis-svc-sel"
+                    className="select select-sm"
+                    value={selectedTaskId}
+                    onChange={(e) => setSelectedTaskId(Number(e.target.value))}
+                  >
+                    {tasksForSelectedTa.map((t) => (
+                      <option key={t.op_id} value={t.op_id}>
+                        {t.operation_name} ({t.duration} min, Provider {t.sp})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field-group">
+                  <label htmlFor="dis-extra" className="field-label">Extra minutes needed</label>
+                  <input
+                    id="dis-extra"
+                    type="number"
+                    min={1}
+                    max={120}
+                    className="input input-sm mono"
+                    style={{ width: '110px' }}
+                    value={extraDuration}
+                    onChange={(e) => setExtraDuration(Math.max(1, Number(e.target.value) || 10))}
+                  />
+                </div>
+              </>
+            )}
+
+            {dType === 'delayed_arrival' && (
+              <>
+                <div className="field-group">
+                  <label htmlFor="dis-arr-ac" className="field-label">Delayed aircraft</label>
+                  <select
+                    id="dis-arr-ac"
+                    className="select select-sm"
+                    value={selectedTaId}
+                    onChange={(e) => setSelectedTaId(Number(e.target.value))}
+                  >
+                    {turnarounds.map((t) => (
+                      <option key={t.turnaround_id} value={t.turnaround_id}>
+                        {aircraftLabel(t.turnaround_id)} (Stand {t.stand_id}, planned {t.sibt}m)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field-group">
+                  <label htmlFor="dis-arr-min" className="field-label">Arrival delay (minutes)</label>
+                  <input
+                    id="dis-arr-min"
+                    type="number"
+                    min={1}
+                    max={180}
+                    className="input input-sm mono"
+                    style={{ width: '120px' }}
+                    value={delayMinutes}
+                    onChange={(e) => setDelayMinutes(Math.max(1, Number(e.target.value) || 20))}
+                  />
+                </div>
+              </>
+            )}
+
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={submitting || Boolean(activeRunningJob)}
+              onClick={() => void handleCalculateRecovery()}
             >
-              <option value="fuel_shortage">Fuel equipment shortage</option>
-              <option value="longer_task">Increased operation duration</option>
-              <option value="delayed_arrival">Delayed aircraft arrival</option>
-            </select>
+              <Play size={15} strokeWidth={1.5} />
+              {activeRunningJob
+                ? 'Calculating revised schedule...'
+                : submitting
+                  ? 'Submitting...'
+                  : 'Calculate Revised Schedule'}
+            </button>
           </div>
-
-          <div className="field-group">
-            <label htmlFor="dis-name" className="field-label">Scenario label</label>
-            <input
-              id="dis-name"
-              className="input input-sm"
-              value={dName}
-              onChange={(e) => setDName(e.target.value)}
-              style={{ width: '210px' }}
-            />
-          </div>
-
-          {dType === 'fuel_shortage' && (
-            <>
-              <div className="field-group">
-                <label htmlFor="dis-sp" className="field-label">Provider (SP)</label>
-                <input
-                  id="dis-sp"
-                  type="number"
-                  min={1}
-                  max={5}
-                  className="input input-sm mono"
-                  style={{ width: '74px' }}
-                  value={provider}
-                  onChange={(e) => setProvider(Number(e.target.value) || 2)}
-                />
-              </div>
-              <div className="field-group">
-                <label htmlFor="dis-fuel-cap" className="field-label">Fuel capacity</label>
-                <input
-                  id="dis-fuel-cap"
-                  type="number"
-                  min={1}
-                  max={10}
-                  className="input input-sm mono"
-                  style={{ width: '84px' }}
-                  value={newFuelCap}
-                  onChange={(e) => setNewFuelCap(Math.max(1, Number(e.target.value) || 1))}
-                />
-              </div>
-            </>
-          )}
-
-          {dType === 'longer_task' && (
-            <>
-              <div className="field-group">
-                <label htmlFor="dis-task-id" className="field-label">Task ID</label>
-                <input
-                  id="dis-task-id"
-                  type="number"
-                  min={1}
-                  className="input input-sm mono"
-                  style={{ width: '84px' }}
-                  value={taskId}
-                  onChange={(e) => setTaskId(Number(e.target.value) || 5)}
-                />
-              </div>
-              <div className="field-group">
-                <label htmlFor="dis-extra-dur" className="field-label">Extra duration (min)</label>
-                <input
-                  id="dis-extra-dur"
-                  type="number"
-                  min={1}
-                  max={120}
-                  className="input input-sm mono"
-                  style={{ width: '110px' }}
-                  value={extraDuration}
-                  onChange={(e) => setExtraDuration(Math.max(1, Number(e.target.value) || 10))}
-                />
-              </div>
-            </>
-          )}
-
-          {dType === 'delayed_arrival' && (
-            <>
-              <div className="field-group">
-                <label htmlFor="dis-ta-id" className="field-label">Turnaround ID</label>
-                <input
-                  id="dis-ta-id"
-                  type="number"
-                  min={1}
-                  className="input input-sm mono"
-                  style={{ width: '94px' }}
-                  value={turnaroundId}
-                  onChange={(e) => setTurnaroundId(Number(e.target.value) || 65)}
-                />
-              </div>
-              <div className="field-group">
-                <label htmlFor="dis-delay" className="field-label">Arrival delay (min)</label>
-                <input
-                  id="dis-delay"
-                  type="number"
-                  min={1}
-                  max={180}
-                  className="input input-sm mono"
-                  style={{ width: '110px' }}
-                  value={delayMinutes}
-                  onChange={(e) => setDelayMinutes(Math.max(1, Number(e.target.value) || 20))}
-                />
-              </div>
-            </>
-          )}
-
-          <div className="field-group">
-            <label htmlFor="dis-buffer" className="field-label">What-if buffer (min)</label>
-            <input
-              id="dis-buffer"
-              type="number"
-              min={0}
-              max={120}
-              className="input input-sm mono"
-              style={{ width: '100px' }}
-              value={targetBuffer}
-              onChange={(e) => setTargetBuffer(Math.max(0, Number(e.target.value) || 0))}
-            />
-          </div>
-
-          <div className="field-group">
-            <label htmlFor="dis-tl" className="field-label">CP-SAT limit (s)</label>
-            <input
-              id="dis-tl"
-              type="number"
-              min={1}
-              max={60}
-              className="input input-sm mono"
-              style={{ width: '86px' }}
-              value={timeLimitSec}
-              onChange={(e) => setTimeLimitSec(Math.max(1, Number(e.target.value) || 15))}
-            />
-          </div>
-
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={() => void handleRunRecovery()}
-            disabled={poller.busy}
-          >
-            <Play size={14} strokeWidth={1.5} />
-            {poller.busy ? 'Calculating recovery...' : 'Create & run recovery'}
-          </button>
         </div>
       </section>
 
-      {/* Saved Disruptions + Result Selection */}
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center', justifyContent: 'space-between' }}>
+      {/* Advanced What-if Settings */}
+      <details className="disclosure">
+        <summary>
+          <span>Advanced what-if settings (optional target buffer &amp; solver limit)</span>
+          <span className="panel-meta">Target buffer: {targetBuffer} min · Solver limit: {timeLimitSec}s</span>
+        </summary>
+        <div className="disclosure-body" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+          <div className="notice">
+            <Info size={15} strokeWidth={1.5} style={{ flexShrink: 0, marginTop: '2px' }} />
+            <span>
+              Adding a departure target buffer only tests how many flights would fit inside a relaxed target window. Extending a target never speeds up actual ground servicing.
+            </span>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px' }}>
+            <div className="field-group">
+              <label htmlFor="rec-buf" className="field-label">Proposed target buffer (min)</label>
+              <input
+                id="rec-buf"
+                type="number"
+                min={0}
+                max={120}
+                className="input input-sm mono"
+                style={{ width: '110px' }}
+                value={targetBuffer}
+                onChange={(e) => setTargetBuffer(Math.max(0, Number(e.target.value) || 0))}
+              />
+            </div>
+            <div className="field-group">
+              <label htmlFor="rec-tl" className="field-label">Optimization time limit (s)</label>
+              <input
+                id="rec-tl"
+                type="number"
+                min={1}
+                max={60}
+                className="input input-sm mono"
+                style={{ width: '110px' }}
+                value={timeLimitSec}
+                onChange={(e) => setTimeLimitSec(Math.max(1, Math.min(60, Number(e.target.value) || 15)))}
+              />
+            </div>
+          </div>
+        </div>
+      </details>
+
+      {/* Before and After Results */}
+      {recoveryJobs.length > 0 && (
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center' }}>
-          <label htmlFor="rec-job-select" className="field-label">Recovery job</label>
+          <label htmlFor="rec-run-sel" className="field-label">Displayed disruption run</label>
           <select
-            id="rec-job-select"
+            id="rec-run-sel"
             className="select select-sm mono"
             value={selectedRecJobId}
             onChange={(e) => setSelectedRecJobId(e.target.value)}
-            style={{ minWidth: '250px' }}
           >
-            {recoveryJobs.length === 0 ? (
-              <option value="">No recovery jobs run yet</option>
-            ) : (
-              recoveryJobs.map((j) => (
-                <option key={j.id} value={j.id}>
-                  {j.id.slice(0, 8)} · {j.status} · {new Date(j.created_at).toLocaleTimeString()}
-                </option>
-              ))
-            )}
+            {recoveryJobs.map((j) => (
+              <option key={j.id} value={j.id}>
+                {j.id.slice(0, 8)} · {j.status} · {new Date(j.created_at).toLocaleTimeString()}
+              </option>
+            ))}
           </select>
 
-          <label htmlFor="base-job-select" className="field-label">Baseline schedule</label>
-          <select
-            id="base-job-select"
-            className="select select-sm mono"
-            value={selectedBaseJobId}
-            onChange={(e) => setSelectedBaseJobId(e.target.value)}
-            style={{ minWidth: '230px' }}
-          >
-            {baselineJobs.length === 0 ? (
-              <option value="">No baseline schedule</option>
-            ) : (
-              baselineJobs.map((j) => (
-                <option key={j.id} value={j.id}>
-                  {j.id.slice(0, 8)} · {new Date(j.created_at).toLocaleTimeString()}
-                </option>
-              ))
-            )}
-          </select>
+          {baselineJobs.length > 0 && (
+            <>
+              <label htmlFor="base-run-sel" className="field-label">Unaffected baseline run</label>
+              <select
+                id="base-run-sel"
+                className="select select-sm mono"
+                value={selectedBaseJobId}
+                onChange={(e) => setSelectedBaseJobId(e.target.value)}
+              >
+                {baselineJobs.map((j) => (
+                  <option key={j.id} value={j.id}>
+                    {j.id.slice(0, 8)} · {new Date(j.created_at).toLocaleTimeString()}
+                  </option>
+                ))}
+              </select>
+            </>
+          )}
         </div>
+      )}
 
-        {recItem && (
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-            <span className={`status-tag ${statusTagClass(recItem.solver_status)}`}>
-              {recItem.selected_algorithm?.toUpperCase()} · {recItem.solver_status}
-            </span>
-            <span className={`status-tag ${statusTagClass(recItem.validation_passed)}`}>
-              {recItem.validation_passed ? 'Checker PASS' : 'Checker FAIL'}
-            </span>
-          </div>
-        )}
-      </div>
+      {!recKpis && selectedRecJob?.status !== 'failed' && !activeRunningJob && (
+        <div className="empty-state">
+          <strong>No disruption recovery calculated yet</strong>
+          <span>Choose a disruption above and click &ldquo;Calculate Revised Schedule&rdquo; to see before-and-after impact.</span>
+        </div>
+      )}
 
-      {/* Before and after KPI comparison */}
       {recItem && recKpis && (
         <>
-          <section className="metric-strip" aria-label="Recovery comparison metrics">
+          {!comparableBaseline && baseKpis && (
+            <div className="notice warn">
+              <Info size={16} strokeWidth={1.5} />
+              <span>
+                Note: The selected unaffected baseline used <strong>{PROFILE_LABELS[baseProfile] ?? baseProfile}</strong> (buffer {baseBuf}m), while this disruption used <strong>{PROFILE_LABELS[recProfile] ?? recProfile}</strong> (buffer {recBuf}m). Compare runs with matching baseline conditions for exact deltas.
+              </span>
+            </div>
+          )}
+
+          <section className="metric-strip" aria-label="Before and after disruption comparison">
             <div className="metric-cell">
-              <span className="metric-label">Disrupted original-target tardiness</span>
+              <span className="metric-label">Original unaffected plan</span>
+              <span className="metric-value">{baseKpis ? `${baseKpis.total_orig_tardiness} min` : 'Not run'}</span>
+              <span className="metric-detail">
+                {baseKpis ? `${baseKpis.num_late} aircraft late before disruption` : 'Generate a baseline schedule to compare'}
+              </span>
+            </div>
+            <div className="metric-cell">
+              <span className="metric-label">Disrupted conventional plan</span>
               <span className="metric-value" style={{ color: 'var(--warn)' }}>
-                {recKpis.total_orig_tardiness} min
+                {greedyRecDelay !== undefined ? `${greedyRecDelay} min` : '—'}
               </span>
               <span className="metric-detail">
-                {recKpis.num_late} late · {recItem.metrics.description}
+                {recItem.metrics.candidates?.greedy?.num_late ?? '—'} aircraft late without optimization
               </span>
             </div>
             <div className="metric-cell">
-              <span className="metric-label">Baseline tardiness (before disruption)</span>
-              <span className="metric-value">{baseKpis ? `${baseKpis.total_orig_tardiness} min` : '—'}</span>
+              <span className="metric-label">Revised optimized plan</span>
+              <span className="metric-value" style={{ color: 'var(--ok)' }}>
+                {optimizedRecDelay} min
+              </span>
               <span className="metric-detail">
-                {baseKpis
-                  ? `Delta: ${recKpis.total_orig_tardiness - baseKpis.total_orig_tardiness >= 0 ? '+' : ''}${recKpis.total_orig_tardiness - baseKpis.total_orig_tardiness} min`
-                  : 'Run a baseline schedule to compare'}
+                {recKpis.num_late} late · {greedyRecDelay !== undefined && optimizedRecDelay !== undefined
+                  ? `Saved ${Math.max(0, greedyRecDelay - optimizedRecDelay)} min under disrupted conditions`
+                  : ''}
               </span>
             </div>
             <div className="metric-cell">
-              <span className="metric-label">Proposed buffered tardiness (what-if)</span>
-              <span className="metric-value">{recKpis.total_adjusted_tardiness} min</span>
-              <span className="metric-detail">
-                Buffer +{recKpis.target_buffer}m · {recKpis.num_adjusted_late} late against adjusted SOBT
-              </span>
-            </div>
-            <div className="metric-cell">
-              <span className="metric-label">Greedy vs CP-SAT recovery</span>
+              <span className="metric-label">Validation &amp; buffered what-if</span>
               <span className="metric-value">
-                {recItem.metrics.candidates?.greedy?.total_tardiness ?? '—'} →{' '}
-                {recItem.metrics.candidates?.cpsat?.total_tardiness ?? '—'}
+                <span className={`status-tag ${statusTagClass(recItem.validation_passed)}`}>
+                  {recItem.validation_passed ? 'Validated' : 'Invalid'}
+                </span>
               </span>
               <span className="metric-detail">
-                CP-SAT saved{' '}
-                {(recItem.metrics.candidates?.greedy?.total_tardiness ?? 0) -
-                  (recItem.metrics.candidates?.cpsat?.total_tardiness ?? 0)}{' '}
-                min vs greedy
+                {recKpis.target_buffer > 0
+                  ? `With +${recKpis.target_buffer}m buffer: ${recKpis.total_adjusted_tardiness} min (${recKpis.num_adjusted_late} late)`
+                  : 'Original departure targets preserved (0m buffer)'}
               </span>
             </div>
           </section>
 
-          <div className="split-2">
-            {/* Per-aircraft before/after table */}
-            <section className="panel">
-              <div className="panel-header">
-                <h2 className="panel-title">Before vs after push-back comparison</h2>
-                <span className="panel-meta">Original target T preserved; adjusted target T+{recKpis.target_buffer}m shown separately</span>
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <h2 className="panel-title">Aircraft-by-aircraft recovery impact</h2>
+                <span className="panel-meta">{recItem.metrics.description}</span>
               </div>
-              <div className="table-wrap" style={{ maxHeight: '380px', overflowY: 'auto' }}>
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Turnaround</th>
-                      <th className="right">Orig T</th>
-                      <th className="right">Adj T</th>
-                      <th className="right">Base P</th>
-                      <th className="right">Rec P</th>
-                      <th className="right">Shift</th>
-                      <th className="right">Orig tard</th>
-                      <th className="right">Adj tard</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {recRows.map((row) => {
-                      const b = baseMap.get(row.ta_id);
-                      const shift = b ? row.P - b.P : null;
-                      return (
-                        <tr key={row.ta_id}>
-                          <td className="mono">TA-{String(row.ta_id).padStart(2, '0')}</td>
-                          <td className="right mono">{row.T}</td>
-                          <td className="right mono">{row.adjusted_target}</td>
-                          <td className="right mono">{b ? b.P : '—'}</td>
-                          <td className="right mono">{row.P}</td>
-                          <td
-                            className="right mono"
-                            style={{
-                              color:
-                                shift !== null && shift > 0
-                                  ? 'var(--warn)'
-                                  : shift !== null && shift < 0
-                                    ? 'var(--ok)'
-                                    : 'var(--text-muted)',
-                            }}
-                          >
-                            {shift === null ? '—' : `${shift > 0 ? '+' : ''}${shift}m`}
-                          </td>
-                          <td className="right mono">{row.orig_tardiness}</td>
-                          <td className="right mono">{row.adjusted_tardiness}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-
-            {/* Saved Disruptions List */}
-            <section className="panel">
-              <div className="panel-header">
-                <h2 className="panel-title">Recorded disruption scenarios</h2>
-                <span className="panel-meta">{disruptions.length} saved</span>
-              </div>
-              {disruptions.length === 0 ? (
-                <div className="empty-state" style={{ padding: '20px' }}>
-                  <span>No disruptions created yet.</span>
-                </div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  {disruptions.map((d) => (
-                    <div
-                      key={d.id}
-                      style={{
-                        padding: '10px 12px',
-                        borderRadius: 'var(--radius-sm)',
-                        background: 'var(--bg-rail)',
-                        border: '1px solid var(--border-subtle)',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: '10px',
-                      }}
-                    >
-                      <div>
-                        <div style={{ fontWeight: 500, fontSize: '13px' }}>{d.name}</div>
-                        <div className="mono" style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
-                          {d.disruption_type} · {JSON.stringify(d.parameters)}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={poller.busy}
-                        onClick={() => void handleRunRecovery(d.id)}
-                      >
-                        Re-run
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
-          </div>
+            </div>
+            <div className="table-wrap" style={{ maxHeight: '380px', overflowY: 'auto' }}>
+              <table className="data-table compact">
+                <thead>
+                  <tr>
+                    <th>Aircraft</th>
+                    <th className="right">Original target</th>
+                    {recKpis.target_buffer > 0 && <th className="right">Buffered target</th>}
+                    <th className="right">Unaffected plan</th>
+                    <th className="right">Revised plan</th>
+                    <th className="right">Change</th>
+                    <th className="right">Delay (original target)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {recRows.map((row) => {
+                    const b = baseMap.get(row.ta_id);
+                    const shift = b ? row.P - b.P : null;
+                    return (
+                      <tr key={row.ta_id}>
+                        <td style={{ fontWeight: 500 }}>{aircraftLabel(row.ta_id)}</td>
+                        <td className="right mono">{row.T} min</td>
+                        {recKpis.target_buffer > 0 && <td className="right mono">{row.adjusted_target} min</td>}
+                        <td className="right mono">{b ? `${b.P} min` : '—'}</td>
+                        <td className="right mono">{row.P} min</td>
+                        <td
+                          className="right mono"
+                          style={{
+                            color:
+                              shift !== null && shift > 0
+                                ? 'var(--warn)'
+                                : shift !== null && shift < 0
+                                  ? 'var(--ok)'
+                                  : 'var(--text-muted)',
+                          }}
+                        >
+                          {shift === null ? '—' : `${shift > 0 ? '+' : ''}${shift} min`}
+                        </td>
+                        <td className="right mono">{row.orig_tardiness} min</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
         </>
       )}
     </>
