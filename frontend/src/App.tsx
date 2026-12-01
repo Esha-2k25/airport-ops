@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from './api/client';
 import { Shell } from './components/Shell';
+import { AircraftPage } from './pages/AircraftPage';
+import { HowItWorksPage } from './pages/HowItWorksPage';
 import { OverviewPage } from './pages/OverviewPage';
-import { SchedulePage } from './pages/SchedulePage';
-import type { AlertItem, JobRecord, Scenario, SectionId } from './types/api';
+import { PlannerPage } from './pages/PlannerPage';
+import { ReportsPage } from './pages/ReportsPage';
+import type { AlertItem, JobRecord, PlannerTabId, Scenario, SectionId } from './types/api';
 import { formatUserError } from './utils/plainText';
 
 const ACTIVE_SCENARIO_STORAGE_KEY = 'airportops_active_scenario_id';
 
 export function App() {
   const [section, setSection] = useState<SectionId>('overview');
+  const [plannerTab, setPlannerTab] = useState<PlannerTabId>('best-plan');
   const [scenarios, setScenarios] = useState<Scenario[]>([]);
   const [activeScenarioId, setActiveScenarioId] = useState<string>('');
   const [jobs, setJobs] = useState<JobRecord[]>([]);
@@ -26,37 +30,45 @@ export function App() {
     }
   }, []);
 
-  const loadScenarios = useCallback(async () => {
-    try {
-      const resp = await api.listScenarios();
-      let list = resp.scenarios;
-      let demo = list.find((s) => s.name === 'Airport Operations Demo' && s.version === 1);
-      if (!demo) {
-        const ensured = await api.ensureDemoScenario();
-        const refreshed = await api.listScenarios();
-        list = refreshed.scenarios;
-        demo = list.find((s) => s.id === ensured.id) ?? list[0];
-      }
-      setScenarios(list);
-      setBootError(null);
-
-      let stored = '';
+  const loadScenarios = useCallback(
+    async (preferredId?: string) => {
       try {
-        stored = window.localStorage.getItem(ACTIVE_SCENARIO_STORAGE_KEY) ?? '';
-      } catch {
-        stored = '';
+        const resp = await api.listScenarios();
+        let list = resp.scenarios;
+        let demo = list.find((s) => s.name === 'Airport Operations Demo' && s.version === 1);
+        if (!demo) {
+          const ensured = await api.ensureDemoScenario();
+          const refreshed = await api.listScenarios();
+          list = refreshed.scenarios;
+          demo = list.find((s) => s.id === ensured.id) ?? list[0];
+        }
+        setScenarios(list);
+        setBootError(null);
+
+        if (preferredId && list.some((s) => s.id === preferredId)) {
+          selectScenario(preferredId);
+          return;
+        }
+
+        let stored = '';
+        try {
+          stored = window.localStorage.getItem(ACTIVE_SCENARIO_STORAGE_KEY) ?? '';
+        } catch {
+          stored = '';
+        }
+        if (stored && list.some((s) => s.id === stored)) {
+          setActiveScenarioId(stored);
+        } else if (demo) {
+          selectScenario(demo.id);
+        } else if (list.length > 0) {
+          selectScenario(list[0].id);
+        }
+      } catch (err) {
+        setBootError(err instanceof Error ? err.message : 'Network error');
       }
-      if (stored && list.some((s) => s.id === stored)) {
-        setActiveScenarioId(stored);
-      } else if (demo) {
-        selectScenario(demo.id);
-      } else if (list.length > 0) {
-        selectScenario(list[0].id);
-      }
-    } catch (err) {
-      setBootError(err instanceof Error ? err.message : 'Network error');
-    }
-  }, [selectScenario]);
+    },
+    [selectScenario]
+  );
 
   const loadSystemFeed = useCallback(async (scenarioId: string) => {
     if (!scenarioId) return;
@@ -68,7 +80,7 @@ export function App() {
       setJobs(jResp.jobs);
       setAlerts(aResp.alerts);
     } catch {
-      // Page sections handle explicit fetch errors
+      // Individual sections report fetch errors explicitly
     }
   }, []);
 
@@ -147,17 +159,10 @@ export function App() {
   );
 
   const activeScenario = scenarios.find((s) => s.id === activeScenarioId) ?? null;
-  const unackedAlertsCount = alerts.filter((a) => !a.acknowledged).length;
   const formattedBootError = bootError ? formatUserError(bootError) : null;
 
   return (
-    <Shell
-      activeSection={section}
-      onSelectSection={setSection}
-      activeScenario={activeScenario}
-      activeJobsCount={activeJobsCount}
-      unackedAlertsCount={unackedAlertsCount}
-    >
+    <Shell activeSection={section} onSelectSection={setSection}>
       {formattedBootError && (
         <div className="error-card" role="alert">
           <strong>What happened: {formattedBootError.whatHappened}</strong>
@@ -170,35 +175,51 @@ export function App() {
         <OverviewPage
           activeScenario={activeScenario}
           jobs={jobs}
-          alerts={alerts}
+          onRefreshFeed={() => loadSystemFeed(activeScenarioId)}
           onRunDefaultJob={runDefaultQuickJob}
-          submittingType={submittingType}
+          onOpenPlannerTab={(tab) => {
+            setPlannerTab(tab);
+            setSection('planner');
+          }}
           onNavigate={setSection}
+          submittingType={submittingType}
         />
       )}
 
-      {section === 'plan' && (
-        <SchedulePage
+      {section === 'aircraft' && (
+        <AircraftPage activeScenario={activeScenario} jobs={jobs} />
+      )}
+
+      {section === 'planner' && (
+        <PlannerPage
           activeScenario={activeScenario}
           jobs={jobs}
+          activeTab={plannerTab}
+          onSelectTab={setPlannerTab}
           onSubmitJob={submitScenarioJob}
         />
       )}
 
-      {section !== 'overview' && section !== 'plan' && (
-        <section className="panel">
-          <h1 className="page-title" style={{ marginBottom: '8px' }}>
-            {section === 'aircraft' && 'Aircraft'}
-            {section === 'whatif' && 'What-if'}
-            {section === 'risk' && 'Delay risk'}
-            {section === 'activity' && 'Activity'}
-            {section === 'how-it-works' && 'How this works'}
-          </h1>
-          <p style={{ margin: 0, color: 'var(--text-secondary)' }}>
-            This section will be updated after you approve Overview and Plan.
-          </p>
-        </section>
+      {section === 'reports' && (
+        <ReportsPage
+          scenarios={scenarios}
+          activeScenario={activeScenario}
+          jobs={jobs}
+          alerts={alerts}
+          onRefresh={() => loadSystemFeed(activeScenarioId)}
+          onSelectScenario={(id) => {
+            selectScenario(id);
+            setSection('overview');
+          }}
+          onScenarioImported={async (id) => {
+            await loadScenarios(id);
+            await loadSystemFeed(id);
+            setSection('overview');
+          }}
+        />
       )}
+
+      {section === 'how-it-works' && <HowItWorksPage />}
     </Shell>
   );
 }

@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: operations-api
+  namespace: airportops
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: operations-api
+  template:
+    metadata:
+      labels:
+        app: operations-api
+    spec:
+      containers:
+        - name: operations-api
+          image: airportopsproject-operations_api:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8001
+          envFrom:
+            - configMapRef:
+                name: airportops-config
+            - secretRef:
+                name: airportops-db-secret
+          volumeMounts:
+            - name: raw-data
+              mountPath: /app/data/raw
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8001
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8001
+            initialDelaySeconds: 15
+            periodSeconds: 10
+      volumes:
+        - name: raw-data
+          hostPath:
+            path: /run/desktop/mnt/host/d/Esha Profile/Documents/5th sem/Cloud computing/AirportOps Project/data/raw
+            type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: operations-api
+  namespace: airportops
+spec:
+  selector:
+    app: operations-api
+  ports:
+    - port: 8001
+      targetPort: 8001

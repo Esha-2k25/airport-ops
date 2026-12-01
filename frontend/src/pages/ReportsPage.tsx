@@ -1,250 +1,175 @@
-import { useState } from 'react';
-import { Check, Download, RefreshCw } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Download } from 'lucide-react';
 import { api } from '../api/client';
-import type { AlertItem, JobRecord, Scenario } from '../types/api';
-import { formatTimestamp, JOB_TYPE_TITLES, statusTagClass } from '../utils/domain';
+import type { AlertItem, HistoricalInsightsResponse, JobRecord, Scenario } from '../types/api';
+import { formatAircraftCode, formatLastRun, formatUserError, toPlainText } from '../utils/plainText';
 
 interface ReportsPageProps {
+  scenarios: Scenario[];
   activeScenario: Scenario | null;
   jobs: JobRecord[];
   alerts: AlertItem[];
   onRefresh: () => Promise<void>;
+  onSelectScenario: (id: string) => void;
+  onScenarioImported: (id: string) => Promise<void>;
 }
 
-export function ReportsPage({ activeScenario, jobs, alerts, onRefresh }: ReportsPageProps) {
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [typeFilter, setTypeFilter] = useState('all');
-  const [ackingId, setAckingId] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
+const KNOWN_FILES = ['FPE.csv', 'FPS.csv', 'FFE.csv', 'FFS.csv', 'MPE.csv', 'MPS.csv'];
 
-  const filteredJobs = jobs.filter((j) => {
-    if (statusFilter !== 'all' && j.status !== statusFilter) return false;
-    if (typeFilter !== 'all' && j.job_type !== typeFilter) return false;
-    return true;
-  });
+function plainJobTitle(j: JobRecord): string {
+  const map: Record<string, string> = {
+    schedule: 'Servicing plan',
+    bottleneck: 'Equipment check',
+    recovery: 'Test a problem',
+    risk_simulation: 'Delay risk check',
+  };
+  const label = map[j.job_type] ?? 'Calculation';
+  if (j.status === 'succeeded') return `${label} finished`;
+  if (j.status === 'failed') return `${label} did not finish`;
+  if (j.status === 'running') return `${label} running`;
+  return `${label} waiting`;
+}
+
+export function ReportsPage({
+  scenarios,
+  activeScenario,
+  jobs,
+  alerts,
+  onRefresh,
+  onSelectScenario,
+  onScenarioImported,
+}: ReportsPageProps) {
+  const [historical, setHistorical] = useState<HistoricalInsightsResponse | null>(null);
+  const [ackPending, setAckPending] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Scenario switching / CSV import inside collapsed disclosure
+  const [importFile, setImportFile] = useState('FPE.csv');
+  const [customName, setCustomName] = useState('');
+  const [csvContent, setCsvContent] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
+
+  useEffect(() => {
+    api
+      .getHistoricalInsights()
+      .then(setHistorical)
+      .catch(() => setHistorical(null));
+  }, []);
 
   const handleAck = async (alertId: string) => {
-    setAckingId(alertId);
+    setAckPending(alertId);
+    setErrorMsg(null);
     try {
       await api.ackAlert(alertId);
       await onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to update notification');
     } finally {
-      setAckingId(null);
+      setAckPending(null);
     }
   };
 
-  const handleRefresh = async () => {
-    setRefreshing(true);
+  const handleFileUpload = async (file: File | undefined) => {
+    if (!file) return;
+    setCsvContent(await file.text());
+    setImportFile(file.name);
+  };
+
+  const handleImport = async () => {
+    setImporting(true);
+    setErrorMsg(null);
     try {
-      await onRefresh();
+      const resp = await api.importScenario({
+        filename: importFile,
+        name: customName.trim() || undefined,
+        csv_content: csvContent ?? undefined,
+        profile: 'default',
+        target_buffer: 0,
+      });
+      setCsvContent(null);
+      setCustomName('');
+      await onScenarioImported(resp.scenario_id);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Import failed');
     } finally {
-      setRefreshing(false);
+      setImporting(false);
     }
   };
 
-  const calcDuration = (j: JobRecord): string => {
-    if (!j.started_at || !j.finished_at) return '—';
-    const ms = new Date(j.finished_at).getTime() - new Date(j.started_at).getTime();
-    if (Number.isNaN(ms) || ms < 0) return '—';
-    return `${(ms / 1000).toFixed(2)}s`;
-  };
-
-  const readableStatus = (s: string) => {
-    if (s === 'succeeded') return 'Completed';
-    if (s === 'running') return 'Running';
-    if (s === 'queued') return 'Waiting in queue';
-    if (s === 'failed') return 'Failed';
-    return s;
-  };
-
-  const readableTitle = (j: JobRecord) => {
-    if (j.status === 'failed') return `${JOB_TYPE_TITLES[j.job_type]?.replace(' completed', '') ?? j.job_type} failed`;
-    if (j.status === 'running' || j.status === 'queued') {
-      return `${JOB_TYPE_TITLES[j.job_type]?.replace(' completed', '') ?? j.job_type} in progress`;
-    }
-    return JOB_TYPE_TITLES[j.job_type] ?? j.job_type;
-  };
+  const formattedError = errorMsg ? formatUserError(errorMsg) : null;
 
   return (
     <>
-      <div className="page-header">
+      <header className="page-head">
         <div>
-          <h1 className="page-title">Reports &amp; Activity</h1>
+          <h1 className="page-headline">Reports</h1>
           <p className="page-subtitle">
-            Review recent calculations, download schedule or risk reports in JSON/CSV format, and acknowledge operational notifications.
+            Download finished results, review updates, and check typical airport turnaround times.
           </p>
         </div>
-        <div className="page-actions">
-          <button type="button" className="btn btn-sm" onClick={() => void handleRefresh()} disabled={refreshing}>
-            <RefreshCw size={14} strokeWidth={1.5} />
-            {refreshing ? 'Refreshing...' : 'Refresh'}
-          </button>
+        <button type="button" className="btn btn-sm" onClick={() => void onRefresh()}>
+          Refresh list
+        </button>
+      </header>
+
+      {formattedError && (
+        <div className="error-card" role="alert">
+          <strong>What happened: {formattedError.whatHappened}</strong>
+          <span>Why: {formattedError.why}</span>
+          <span>What to do: {formattedError.whatToDo}</span>
         </div>
-      </div>
+      )}
 
       {/* Recent Calculations */}
-      <section className="panel">
-        <div className="panel-header">
-          <div>
-            <h2 className="panel-title">Recent calculations</h2>
-            <span className="panel-meta">
-              {activeScenario ? `${activeScenario.name}` : 'Active plan'} · {filteredJobs.length} shown
-            </span>
-          </div>
-          <div style={{ display: 'flex', gap: '8px' }}>
-            <select
-              aria-label="Filter calculation type"
-              className="select select-sm"
-              value={typeFilter}
-              onChange={(e) => setTypeFilter(e.target.value)}
-            >
-              <option value="all">All analyses</option>
-              <option value="schedule">Servicing schedule</option>
-              <option value="bottleneck">Equipment analysis</option>
-              <option value="recovery">Disruption recovery</option>
-              <option value="risk_simulation">Delay risk analysis</option>
-            </select>
-            <select
-              aria-label="Filter status"
-              className="select select-sm"
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-            >
-              <option value="all">All statuses</option>
-              <option value="queued">Queued</option>
-              <option value="running">Running</option>
-              <option value="succeeded">Completed</option>
-              <option value="failed">Failed</option>
-            </select>
-          </div>
-        </div>
-
-        {filteredJobs.length === 0 ? (
-          <div className="empty-state" style={{ padding: '24px' }}>
-            <span>No calculations match the selected filters yet.</span>
-          </div>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-            {filteredJobs.map((j) => (
-              <div
-                key={j.id}
-                style={{
-                  padding: '12px 14px',
-                  borderRadius: 'var(--radius-sm)',
-                  border: '1px solid var(--border-hairline)',
-                  background: 'var(--bg-subtle)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '8px',
-                }}
-              >
-                <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '10px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                    <span className={`status-tag ${statusTagClass(j.status)}`}>{readableStatus(j.status)}</span>
-                    <strong style={{ fontSize: '14px' }}>{readableTitle(j)}</strong>
-                    <span style={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}>
-                      {formatTimestamp(j.created_at)} · Duration {calcDuration(j)}
-                    </span>
-                  </div>
-
-                  {j.status === 'succeeded' && (
-                    <div style={{ display: 'inline-flex', gap: '6px' }}>
-                      <a
-                        href={api.exportReportUrl(j.id, 'json')}
-                        className="btn btn-sm"
-                        style={{ textDecoration: 'none' }}
-                        download
-                      >
-                        <Download size={13} strokeWidth={1.5} />
-                        Download JSON
-                      </a>
-                      <a
-                        href={api.exportReportUrl(j.id, 'csv')}
-                        className="btn btn-sm"
-                        style={{ textDecoration: 'none' }}
-                        download
-                      >
-                        <Download size={13} strokeWidth={1.5} />
-                        Download CSV
-                      </a>
-                    </div>
-                  )}
-                </div>
-
-                {j.error_message && (
-                  <div style={{ fontSize: '12.5px', color: 'var(--danger)' }}>
-                    Reason: {j.error_message}
-                  </div>
-                )}
-
-                <details style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-                  <summary style={{ cursor: 'pointer', color: 'var(--text-muted)' }}>
-                    Technical execution details
-                  </summary>
-                  <div className="mono" style={{ marginTop: '6px', display: 'flex', flexWrap: 'wrap', gap: '14px' }}>
-                    <span>Job ID: {j.id}</span>
-                    <span>Queue: {j.queue_name}</span>
-                    <span>Worker: {j.worker_id ?? 'unassigned'}</span>
-                    <span>Attempts: {j.attempts}/{j.max_attempts}</span>
-                    <span>Created: {j.created_at}</span>
-                    {j.finished_at && <span>Finished: {j.finished_at}</span>}
-                  </div>
-                </details>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* Persisted Notifications */}
-      <section className="panel">
-        <div className="panel-header">
-          <div>
-            <h2 className="panel-title">Notifications</h2>
-            <span className="panel-meta">{alerts.length} persisted alerts for this scenario</span>
-          </div>
-        </div>
-
-        {alerts.length === 0 ? (
-          <div className="empty-state" style={{ padding: '24px' }}>
-            <span>No notifications recorded yet.</span>
-          </div>
+      <section className="section-block" aria-label="Recent calculations">
+        <h2 className="section-title">Recent calculations</h2>
+        {jobs.length === 0 ? (
+          <p style={{ margin: 0, color: 'var(--text-secondary)' }}>
+            No calculations recorded yet. Run an analysis from Overview or Planner.
+          </p>
         ) : (
           <div className="table-wrap">
-            <table className="data-table">
+            <table className="way-table">
               <thead>
                 <tr>
-                  <th>Level</th>
-                  <th>Notification</th>
-                  <th>Details</th>
-                  <th className="right">Time</th>
-                  <th className="right">Status</th>
+                  <th>Calculation</th>
+                  <th className="right">Finished</th>
+                  <th className="right">Downloads</th>
                 </tr>
               </thead>
               <tbody>
-                {alerts.map((al) => (
-                  <tr key={al.id}>
+                {jobs.slice(0, 12).map((j) => (
+                  <tr key={j.id}>
                     <td>
-                      <span className={`status-tag ${statusTagClass(al.severity)}`}>
-                        {al.severity === 'critical' ? 'Attention' : al.severity === 'warning' ? 'Notice' : 'Info'}
-                      </span>
+                      <div style={{ fontWeight: 500 }}>{plainJobTitle(j)}</div>
+                      {j.error_message && (
+                        <div style={{ color: 'var(--danger)', fontSize: '15px', marginTop: '4px' }}>
+                          {toPlainText(j.error_message)}
+                        </div>
+                      )}
+                      <details style={{ marginTop: '6px', fontSize: '14px', color: 'var(--text-muted)' }}>
+                        <summary style={{ cursor: 'pointer' }}>Technical details</summary>
+                        <div style={{ marginTop: '4px' }}>
+                          UUID: {j.id} · Queue: {j.queue_name} · Worker: {j.worker_id ?? 'unassigned'} ·
+                          Attempts: {j.attempts}/{j.max_attempts}
+                        </div>
+                      </details>
                     </td>
-                    <td style={{ fontWeight: 600 }}>{al.title}</td>
-                    <td style={{ color: 'var(--text-secondary)', fontSize: '13px' }}>{al.message}</td>
-                    <td className="right mono">{formatTimestamp(al.created_at)}</td>
+                    <td className="right time-col" style={{ color: 'var(--text-secondary)' }}>
+                      {formatLastRun(j.finished_at || j.created_at)}
+                    </td>
                     <td className="right">
-                      {al.acknowledged ? (
-                        <span className="status-tag ok">Acknowledged</span>
+                      {j.status === 'succeeded' ? (
+                        <span style={{ display: 'inline-flex', gap: '8px' }}>
+                          <a href={api.exportReportUrl(j.id, 'json')} className="btn btn-sm" download>
+                            <Download size={14} /> JSON
+                          </a>
+                          <a href={api.exportReportUrl(j.id, 'csv')} className="btn btn-sm" download>
+                            <Download size={14} /> CSV
+                          </a>
+                        </span>
                       ) : (
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={ackingId === al.id}
-                          onClick={() => void handleAck(al.id)}
-                        >
-                          <Check size={13} strokeWidth={1.5} />
-                          {ackingId === al.id ? 'Saving...' : 'Acknowledge'}
-                        </button>
+                        <span style={{ color: 'var(--text-muted)' }}>—</span>
                       )}
                     </td>
                   </tr>
@@ -254,6 +179,185 @@ export function ReportsPage({ activeScenario, jobs, alerts, onRefresh }: Reports
           </div>
         )}
       </section>
+
+      {/* Notifications */}
+      <section className="section-block" aria-label="Notifications">
+        <h2 className="section-title">Notifications</h2>
+        {alerts.length === 0 ? (
+          <p style={{ margin: 0, color: 'var(--text-secondary)' }}>
+            No notifications right now.
+          </p>
+        ) : (
+          <div style={{ borderTop: '1px solid var(--border-divider)' }}>
+            {alerts.slice(0, 12).map((al) => (
+              <div
+                key={al.id}
+                style={{
+                  padding: '14px 0',
+                  borderBottom: '1px solid var(--border-divider)',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: '16px',
+                }}
+              >
+                <div style={{ flex: '1 1 420px' }}>
+                  <div style={{ fontWeight: 600 }}>{toPlainText(al.title)}</div>
+                  <div style={{ color: 'var(--text-secondary)' }}>{toPlainText(al.message)}</div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+                  <span className="time-col" style={{ fontSize: '14px', color: 'var(--text-muted)' }}>
+                    {formatLastRun(al.created_at)}
+                  </span>
+                  {al.acknowledged ? (
+                    <span style={{ fontSize: '14px', color: 'var(--text-muted)' }}>Acknowledged</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={ackPending === al.id}
+                      onClick={() => void handleAck(al.id)}
+                    >
+                      {ackPending === al.id ? 'Saving...' : 'Acknowledge'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Typical Turnaround Times (separate reference data with full aircraft names) */}
+      <section className="section-block" aria-label="Typical turnaround times">
+        <h2 className="section-title">Typical turnaround times</h2>
+        {!historical ? (
+          <p style={{ margin: 0, color: 'var(--text-secondary)' }}>
+            Reference airport turnaround averages are unavailable right now.
+          </p>
+        ) : (
+          <>
+            <p style={{ margin: 0, color: 'var(--text-secondary)' }}>
+              Observed averages across {historical.record_count.toLocaleString()} flights at a 20-stand airport
+              (median <span className="time-col">{historical.overall.median_minutes} min</span>, average{' '}
+              <span className="time-col">{historical.overall.mean_minutes} min</span>).
+            </p>
+            <div className="table-wrap">
+              <table className="way-table">
+                <thead>
+                  <tr>
+                    <th>Aircraft type</th>
+                    <th className="right">Flights observed</th>
+                    <th className="right">Average time</th>
+                    <th className="right">Typical (median)</th>
+                    <th className="right">Range</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {historical.by_aircraft_type.map((row) => (
+                    <tr key={row.aircraft_type}>
+                      <td style={{ fontWeight: 500 }}>{formatAircraftCode(row.aircraft_type)}</td>
+                      <td className="right">{row.count.toLocaleString()}</td>
+                      <td className="right time-col">{row.mean_minutes} min</td>
+                      <td className="right time-col">{row.median_minutes} min</td>
+                      <td className="right time-col">
+                        {row.min_minutes}–{row.max_minutes} min
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </section>
+
+      {/* Collapsed Scenario Switching & Custom CSV Upload */}
+      <details className="disclosure">
+        <summary>
+          <span>Technical details: switch dataset or upload CSV</span>
+          <span>{scenarios.length} stored</span>
+        </summary>
+        <div className="disclosure-body">
+          <div className="table-wrap">
+            <table className="way-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Source file</th>
+                  <th>Version</th>
+                  <th className="right">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {scenarios.map((s) => {
+                  const isActive = activeScenario?.id === s.id;
+                  return (
+                    <tr key={s.id}>
+                      <td style={{ fontWeight: isActive ? 600 : 400 }}>{s.name}</td>
+                      <td>{s.source_filename}</td>
+                      <td>v{s.version}</td>
+                      <td className="right">
+                        {isActive ? (
+                          <span style={{ color: 'var(--success)', fontWeight: 600 }}>Active</span>
+                        ) : (
+                          <button type="button" className="btn btn-sm" onClick={() => onSelectScenario(s.id)}>
+                            Open
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'flex-end', paddingTop: '8px' }}>
+            <div className="field-group">
+              <label htmlFor="rp-file" className="field-label">Sample file</label>
+              <select
+                id="rp-file"
+                className="select select-sm"
+                value={importFile}
+                onChange={(e) => {
+                  setImportFile(e.target.value);
+                  setCsvContent(null);
+                }}
+              >
+                {KNOWN_FILES.map((f) => (
+                  <option key={f} value={f}>{f}</option>
+                ))}
+              </select>
+            </div>
+            <div className="field-group">
+              <label htmlFor="rp-name" className="field-label">Name (optional)</label>
+              <input
+                id="rp-name"
+                className="input input-sm"
+                placeholder="e.g. Test runs"
+                value={customName}
+                onChange={(e) => setCustomName(e.target.value)}
+              />
+            </div>
+            <div className="field-group">
+              <label htmlFor="rp-csv" className="field-label">Or upload CSV</label>
+              <input
+                id="rp-csv"
+                type="file"
+                accept=".csv,text/csv"
+                className="input input-sm"
+                style={{ paddingTop: '4px' }}
+                onChange={(e) => void handleFileUpload(e.target.files?.[0])}
+              />
+            </div>
+            <button type="button" className="btn btn-sm btn-primary" disabled={importing} onClick={() => void handleImport()}>
+              {importing ? 'Importing...' : 'Import scenario'}
+            </button>
+          </div>
+        </div>
+      </details>
     </>
   );
 }

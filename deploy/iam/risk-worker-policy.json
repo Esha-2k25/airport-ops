@@ -1,0 +1,23 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage",
+        "sqs:ChangeMessageVisibility",
+        "sqs:GetQueueAttributes"
+      ],
+      "Resource": [
+        "arn:aws:sqs:<AWS_REGION>:<AWS_ACCOUNT_ID>:airportops-risk",
+        "arn:aws:sqs:<AWS_REGION>:<AWS_ACCOUNT_ID>:airportops-risk-dlq"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["sns:Publish"],
+      "Resource": ["<SNS_TOPIC_ARN>"]
+    }
+  ]
+}

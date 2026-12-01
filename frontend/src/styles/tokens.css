@@ -1,49 +1,35 @@
 :root {
-  --bg-canvas: #F5F7FA;
+  --bg-canvas: #F6F5F1;
   --bg-surface: #FFFFFF;
-  --bg-subtle: #EDF2F7;
-  --bg-hover: #E5ECF4;
+  --bg-tint: #EEECE6;
 
-  --bg-nav: #172C42;
-  --bg-nav-hover: #1F3B58;
-  --bg-nav-active: #26476A;
-  --text-on-nav: #F4F7FB;
-  --text-on-nav-muted: #A9BDD3;
+  --text-primary: #1B1F24;
+  --text-secondary: #4B535E;
+  --text-muted: #555E69;
 
-  --border-hairline: #D7E0EA;
-  --border-subtle: #E7EDF4;
-  --border-strong: #B8C6D6;
+  --border-divider: #D8D4C9;
+  --border-strong: #9EA4AE;
 
-  --text-primary: #132334;
-  --text-secondary: #41556B;
-  --text-muted: #5F7388;
-
-  /* Single primary accent (navy) */
-  --accent: #172C42;
-  --accent-hover: #1F3B58;
-  --accent-soft: #E9F0F7;
+  --accent: #0B4F8A;
+  --accent-hover: #083C6A;
   --accent-ink: #FFFFFF;
+  --accent-tint: #E9F0F6;
 
-  /* Errors only */
-  --danger: #A62B36;
-  --danger-dim: #FDF0F1;
-  --danger-border: #EAC2C6;
+  --warn-bar: #C77700;
+  --warn-text: #8A5000;
+  --success: #2F7D4F;
+  --danger: #B02A37;
+  --danger-bg: #FDF1F2;
 
-  /* Timeline task groups (strictly 4 colors max) */
-  --tl-passengers: #4B6B8A;
-  --tl-servicing: #2A7B76;
-  --tl-fuel: #B97214;
-  --tl-pushback: #172C42;
+  /* Max 4 calm colors for timelines */
+  --tl-standard: #0B4F8A;
+  --tl-service: #4B535E;
+  --tl-late: #C77700;
+  --tl-pushback: #2F7D4F;
 
-  --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-sans: 'Public Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  --radius-xs: 4px;
-  --radius-sm: 6px;
-  --radius-md: 8px;
-
-  --shadow-subtle: 0 1px 2px rgba(19, 35, 52, 0.05);
-  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --rail-width: 244px;
-  --topbar-height: 60px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
 }

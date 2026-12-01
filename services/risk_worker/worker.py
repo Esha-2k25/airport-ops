@@ -14,25 +14,34 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
 import uuid
 
 from engine.risk_sim import run_risk_simulation
 from shared.db import get_conn, init_db
-from shared.queue import QUEUE_ANALYTICS_EVENTS, QUEUE_RISK, PostgresQueueAdapter
+from shared.kpis import enrich_risk_metrics
+from shared.log import log_json
+from shared.queue import (
+    QUEUE_RISK,
+    QueueAdapter,
+    get_queue_adapter,
+)
 from shared.snapshots import capacity_from_json, instance_from_snapshot_tasks
+from shared.worker_runtime import poll_once, reconcile_dlq_jobs, run_worker_loop
 
 
 POLL_INTERVAL_S = float(os.environ.get("WORKER_POLL_INTERVAL_S", "1.0"))
-VISIBILITY_TIMEOUT_S = int(os.environ.get("VISIBILITY_TIMEOUT_S", "180"))
+VISIBILITY_TIMEOUT_S = int(os.environ.get("VISIBILITY_TIMEOUT_S", "30"))
 WORKER_ID = os.environ.get("WORKER_ID", f"risk-{socket.gethostname()}-{os.getpid()}")
 
 _STOP = False
 
 
-def _handle_sig(_signum, _frame):
+def _handle_sig(signum, _frame):
     global _STOP
     _STOP = True
+    log_json("risk_worker", "sigterm_received", worker_id=WORKER_ID, signal=signum)
 
 
 def _persist_result(
@@ -102,7 +111,7 @@ def _execute_job(job: dict) -> tuple[bool, str | None]:
         target_buffer=target_buffer,
     )
 
-    metrics = {
+    metrics = enrich_risk_metrics({
         "profile": profile,
         "uncertainty_level": rr.profile,
         "requested_runs": rr.n_runs,
@@ -116,7 +125,7 @@ def _execute_job(job: dict) -> tuple[bool, str | None]:
         "aggregate": rr.aggregate,
         "per_aircraft": rr.per_aircraft,
         "excluded_uncertainty": rr.excluded_uncertainty,
-    }
+    })
     ok = rr.valid_runs > 0
     err = None if ok else f"All {rr.n_runs} risk simulation runs failed validation"
     _persist_result(
@@ -131,97 +140,30 @@ def _execute_job(job: dict) -> tuple[bool, str | None]:
     return ok, err
 
 
-def process_one(queue: PostgresQueueAdapter) -> bool:
-    msg = queue.claim(QUEUE_RISK, WORKER_ID, visibility_timeout_s=VISIBILITY_TIMEOUT_S)
-    if msg is None:
-        return False
+def process_one(queue: QueueAdapter, sns_client=None) -> bool:
+    worked, _ = poll_once(
+        queue,
+        service_name="risk_worker",
+        queue_name=QUEUE_RISK,
+        worker_id=WORKER_ID,
+        visibility_timeout_s=VISIBILITY_TIMEOUT_S,
+        execute_fn=_execute_job,
+        stop_flag=lambda: _STOP,
+        sns_client=sns_client,
+    )
+    return worked
 
-    job_id = msg.payload["job_id"]
-    try:
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE jobs
-                    SET status = 'running',
-                        attempts = %s,
-                        worker_id = %s,
-                        started_at = COALESCE(started_at, NOW()),
-                        updated_at = NOW()
-                    WHERE id = %s
-                    RETURNING id::text AS id, scenario_id::text AS scenario_id, job_type,
-                              input_snapshot_json, attempts, max_attempts
-                    """,
-                    (msg.attempts, WORKER_ID, job_id),
-                )
-                job = cur.fetchone()
-            conn.commit()
 
-        if not job:
-            queue.nack(msg.receipt_handle, f"Job {job_id} missing in jobs table")
-            return True
-
-        ok, err = _execute_job(job)
-
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE jobs
-                    SET status = %s,
-                        error_message = %s,
-                        finished_at = NOW(),
-                        updated_at = NOW()
-                    WHERE id = %s
-                    """,
-                    ("succeeded" if ok else "failed", err, job_id),
-                )
-            conn.commit()
-
-        queue.enqueue(
-            QUEUE_ANALYTICS_EVENTS,
-            f"job_completed:{job_id}",
-            {
-                "event_type": "job_completed",
-                "job_id": job_id,
-                "scenario_id": job["scenario_id"],
-                "job_type": job["job_type"],
-                "status": "succeeded" if ok else "failed",
-            },
-        )
-        queue.ack(msg.receipt_handle)
-        print(f"[{WORKER_ID}] processed job={job_id} ok={ok}", flush=True)
-    except Exception as exc:
-        err_str = f"{type(exc).__name__}: {exc}"
-        new_q_status = queue.nack(msg.receipt_handle, err_str)
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                if new_q_status == "dead_letter":
-                    cur.execute(
-                        """
-                        UPDATE jobs
-                        SET status = 'failed',
-                            error_message = %s,
-                            finished_at = NOW(),
-                            updated_at = NOW()
-                        WHERE id = %s
-                        """,
-                        (f"Moved to DLQ after max attempts: {err_str}", job_id),
-                    )
-                else:
-                    cur.execute(
-                        """
-                        UPDATE jobs
-                        SET status = 'queued',
-                            error_message = %s,
-                            updated_at = NOW()
-                        WHERE id = %s
-                        """,
-                        (f"Retrying after error: {err_str}", job_id),
-                    )
-            conn.commit()
-        print(f"[{WORKER_ID}] error job={job_id} q_status={new_q_status}: {err_str}", file=sys.stderr, flush=True)
-    return True
+def reconcile_dlq(queue: QueueAdapter, dlq_url: str | None = None, sns_client=None) -> int:
+    return reconcile_dlq_jobs(
+        queue,
+        service_name="risk_worker",
+        worker_id=WORKER_ID,
+        queue_name=QUEUE_RISK,
+        visibility_timeout_s=VISIBILITY_TIMEOUT_S,
+        dlq_url=dlq_url,
+        sns_client=sns_client,
+    )
 
 
 def main() -> None:
@@ -233,15 +175,22 @@ def main() -> None:
     signal.signal(signal.SIGINT, _handle_sig)
 
     init_db()
-    queue = PostgresQueueAdapter()
-    print(f"[{WORKER_ID}] started; listening on queue={QUEUE_RISK}", flush=True)
+    queue = get_queue_adapter()
+    log_json("risk_worker", "worker_started", worker_id=WORKER_ID, queue=QUEUE_RISK)
 
-    while not _STOP:
-        worked = process_one(queue)
-        if args.once and not worked:
-            break
-        if not worked:
-            time.sleep(POLL_INTERVAL_S)
+    run_worker_loop(
+        queue,
+        service_name="risk_worker",
+        queue_name=QUEUE_RISK,
+        worker_id=WORKER_ID,
+        poll_interval_s=POLL_INTERVAL_S,
+        visibility_timeout_s=VISIBILITY_TIMEOUT_S,
+        execute_fn=_execute_job,
+        stop_flag=lambda: _STOP,
+        once=args.once,
+    )
+
+    log_json("risk_worker", "worker_stopped", worker_id=WORKER_ID)
 
 
 if __name__ == "__main__":

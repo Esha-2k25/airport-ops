@@ -20,8 +20,11 @@ from pydantic import BaseModel, Field
 from engine.config import CAPACITY_PROFILES, compute_default_horizon
 from engine.critical_path import compute_critical_path, critical_path_summary, pushback_cp_metrics
 from engine.loader import find_csv, instance_summary, load_csv, parse_instance
+from shared.dataset_store import resolve_data_root
 from shared.db import get_conn, init_db
-from shared.queue import QUEUE_OPTIMIZATION, QUEUE_RISK, PostgresQueueAdapter
+from shared.kpis import enrich_risk_metrics, enrich_schedule_metrics
+from shared.log import log_json
+from shared.queue import QUEUE_OPTIMIZATION, QUEUE_RISK, get_queue_adapter
 from shared.snapshots import (
     build_snapshot_capacity,
     capacity_to_json,
@@ -32,7 +35,7 @@ from shared.snapshots import (
 
 
 DATA_ROOT = os.environ.get("DATA_ROOT", "data/raw")
-queue = PostgresQueueAdapter()
+queue = get_queue_adapter()
 
 
 DEMO_SCENARIO_NAME = "Airport Operations Demo"
@@ -56,6 +59,15 @@ def _ensure_demo_scenario_sync() -> dict:
             )
             existing = cur.fetchone()
             if existing:
+                # Demo hygiene: ensure Demo never retains stale failed jobs or their alerts
+                cur.execute(
+                    "DELETE FROM alerts WHERE job_id IN (SELECT id FROM jobs WHERE scenario_id = %s AND status = 'failed')",
+                    (existing["id"],),
+                )
+                cur.execute(
+                    "DELETE FROM jobs WHERE scenario_id = %s AND status = 'failed'",
+                    (existing["id"],),
+                )
                 conn.commit()
                 return {**existing, "created": False}
 
@@ -97,6 +109,15 @@ def _ensure_demo_scenario_sync() -> dict:
             )
             existing = cur.fetchone()
             if existing:
+                # Demo hygiene: ensure Demo never retains stale failed jobs or their alerts
+                cur.execute(
+                    "DELETE FROM alerts WHERE job_id IN (SELECT id FROM jobs WHERE scenario_id = %s AND status = 'failed')",
+                    (existing["id"],),
+                )
+                cur.execute(
+                    "DELETE FROM jobs WHERE scenario_id = %s AND status = 'failed'",
+                    (existing["id"],),
+                )
                 conn.commit()
                 return {**existing, "created": False}
 
@@ -160,6 +181,8 @@ def _ensure_demo_scenario_sync() -> dict:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    global DATA_ROOT
+    DATA_ROOT = resolve_data_root()
     init_db()
     try:
         _ensure_demo_scenario_sync()
@@ -224,6 +247,73 @@ def _validate_uuid(val: str, label: str = "id") -> str:
         return str(uuid.UUID(val))
     except ValueError:
         raise HTTPException(status_code=400, detail=f"Invalid UUID for {label}: {val!r}")
+
+
+_EQUIP_PLAIN_META: Dict[int, tuple[str, str]] = {
+    1: ("baggage loader", "have baggage loaded"),
+    2: ("cabin cleaning crew", "have cabins cleaned"),
+    3: ("catering truck", "receive catering"),
+    4: ("fuel vehicle", "be refuelled"),
+    5: ("water truck", "receive potable water"),
+    6: ("toilet truck", "receive toilet servicing"),
+    7: ("push-back tractor", "be pushed back"),
+}
+
+
+def _validate_capacity_against_tasks(inst, cap: Dict[tuple[int, int], int]) -> None:
+    """Reject 0 or insufficient capacity for any (sp, resource_type) pool that has tasks (HTTP 422)."""
+    max_req_by_pool: Dict[tuple[int, int], int] = {}
+    for t in inst.tasks.values():
+        if t.resource_type > 0 and t.required_units > 0:
+            key = (t.sp, t.resource_type)
+            max_req_by_pool[key] = max(max_req_by_pool.get(key, 0), t.required_units)
+
+    for (sp, rt), req_units in sorted(max_req_by_pool.items()):
+        avail = cap.get((sp, rt), 0)
+        equip_name, action_verb = _EQUIP_PLAIN_META.get(rt, ("equipment unit", "be serviced"))
+        if avail <= 0:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Provider {sp} would have no {equip_name}, so its aircraft could not {action_verb}. Keep at least {req_units}.",
+            )
+        if avail < req_units:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Provider {sp} needs at least {req_units} {equip_name}(s) for a single task (got {avail}).",
+            )
+
+
+def _validate_disruption_against_tasks(inst, d_type: str, params: Dict[str, Any]) -> None:
+    """Reject impossible disruption parameters cleanly (HTTP 422)."""
+    if d_type == "fuel_shortage":
+        sp = int(params.get("provider", 2))
+        new_cap = int(params.get("new_capacity", 1))
+        max_req = max(
+            (t.required_units for t in inst.tasks.values() if t.sp == sp and t.resource_type == 4),
+            default=0,
+        )
+        if max_req > 0 and new_cap <= 0:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Provider {sp} would have no fuel vehicle, so its aircraft could not be refuelled. Keep at least {max_req}.",
+            )
+        if max_req > 0 and new_cap < max_req:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Provider {sp} needs at least {max_req} fuel vehicle(s) to refuel an aircraft (got {new_cap}).",
+            )
+    elif d_type == "longer_task":
+        extra = int(params.get("extra_duration", 10))
+        if extra < 1:
+            raise HTTPException(status_code=422, detail="Extra minutes must be at least 1.")
+        if "task_id" in params and int(params["task_id"]) not in inst.tasks:
+            raise HTTPException(status_code=422, detail=f"Task {params['task_id']} was not found in this scenario.")
+    elif d_type == "delayed_arrival":
+        delay = int(params.get("delay_minutes", 20))
+        if delay < 1:
+            raise HTTPException(status_code=422, detail="Arrival delay must be at least 1 minute.")
+        if "turnaround_id" in params and int(params["turnaround_id"]) not in inst.turnaround_ids:
+            raise HTTPException(status_code=422, detail=f"Aircraft {params['turnaround_id']} was not found in this scenario.")
 
 
 def _load_scenario_tasks_from_db(conn, scenario_id: str) -> List[dict]:
@@ -317,6 +407,8 @@ def import_scenario(req: ImportScenarioRequest):
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"Validation failed: {exc}")
+
+    _validate_capacity_against_tasks(inst, cap)
 
     cp_starts = compute_critical_path(inst)
     cp_metrics = pushback_cp_metrics(inst, cp_starts)
@@ -570,6 +662,7 @@ def update_resource_config(scenario_id: str, req: ResourceConfigUpdateRequest):
             overrides_parsed = parse_overrides_payload(req.capacity_overrides)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"Invalid resource config: {exc}")
+        _validate_capacity_against_tasks(inst, cap)
 
         new_config = dict(row["config_json"])
         new_config["profile"] = req.profile
@@ -597,6 +690,10 @@ def create_disruption(scenario_id: str, req: DisruptionCreateRequest):
             cur.execute("SELECT id FROM scenarios WHERE id = %s", (sid,))
             if not cur.fetchone():
                 raise HTTPException(status_code=404, detail="Scenario not found")
+            task_dicts = _load_scenario_tasks_from_db(conn, sid)
+        inst = instance_from_snapshot_tasks(task_dicts)
+        _validate_disruption_against_tasks(inst, req.disruption_type, req.parameters)
+        with conn.cursor() as cur:
             cur.execute(
                 """
                 INSERT INTO disruptions (id, scenario_id, name, disruption_type, parameters_json)
@@ -698,6 +795,13 @@ def submit_job(req: JobSubmitRequest):
             cap = build_snapshot_capacity(inst, profile, effective_overrides)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"Invalid job capacity config: {exc}")
+        _validate_capacity_against_tasks(inst, cap)
+        if req.job_type == "recovery" and disruption_payload is not None:
+            _validate_disruption_against_tasks(
+                inst,
+                disruption_payload["disruption_type"],
+                disruption_payload.get("parameters") or {},
+            )
 
         horizon = req.horizon if req.horizon is not None else int(
             sc_cfg.get("default_horizon", compute_default_horizon(inst))
@@ -764,6 +868,14 @@ def submit_job(req: JobSubmitRequest):
             conn.commit()
         raise HTTPException(status_code=500, detail=f"Job {job_id} failed to enqueue: {exc}")
 
+    log_json(
+        "operations_api",
+        "job_submitted",
+        job_id=job_id,
+        scenario_id=sid,
+        job_type=req.job_type,
+        queue=queue_name,
+    )
     return {
         "job_id": job_id,
         "scenario_id": sid,
@@ -771,6 +883,72 @@ def submit_job(req: JobSubmitRequest):
         "queue_name": queue_name,
         "status": "queued",
     }
+
+
+@app.post("/api/operations/scenarios/{scenario_id}/run-all", status_code=202)
+def run_all_default_analyses(scenario_id: str):
+    """
+    Queue schedule, equipment check (bottleneck), and delay risk simulation (500 runs, medium, seed 42)
+    in order, skipping any type that already has a succeeded job in this scenario.
+    """
+    sid = _validate_uuid(scenario_id, "scenario_id")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM scenarios WHERE id = %s", (sid,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="Scenario not found")
+            cur.execute(
+                """
+                SELECT id::text AS id, job_type
+                FROM jobs
+                WHERE scenario_id = %s AND status = 'succeeded'
+                ORDER BY created_at DESC
+                """,
+                (sid,),
+            )
+            existing = {}
+            for r in cur.fetchall():
+                if r["job_type"] not in existing:
+                    existing[r["job_type"]] = r["id"]
+
+    queued = []
+    skipped = []
+    specs = [
+        JobSubmitRequest(
+            scenario_id=sid,
+            job_type="schedule",
+            profile="default",
+            capacity_overrides={},
+            target_buffer=0,
+            time_limit_sec=15.0,
+            run_cpsat=True,
+        ),
+        JobSubmitRequest(
+            scenario_id=sid,
+            job_type="bottleneck",
+            profile="default",
+            capacity_overrides={},
+            target_buffer=0,
+        ),
+        JobSubmitRequest(
+            scenario_id=sid,
+            job_type="risk_simulation",
+            profile="default",
+            capacity_overrides={},
+            target_buffer=0,
+            uncertainty_level="medium",
+            n_runs=500,
+            seed=42,
+            batch_key="medium_s42_500",
+        ),
+    ]
+    for req in specs:
+        if req.job_type in existing:
+            skipped.append({"job_type": req.job_type, "existing_job_id": existing[req.job_type]})
+        else:
+            queued.append(submit_job(req))
+
+    return {"scenario_id": sid, "queued": queued, "skipped": skipped}
 
 
 @app.get("/api/operations/jobs")
@@ -862,7 +1040,12 @@ def get_job_results(job_id: str, include_intervals: bool = Query(default=True)):
             r["intervals"] = r.pop("intervals_json")
         else:
             r["interval_count"] = len(r.pop("intervals_json"))
-        r["metrics"] = r.pop("metrics_json")
+        metrics = r.pop("metrics_json")
+        if job["job_type"] in ("schedule", "recovery"):
+            metrics = enrich_schedule_metrics(metrics, r.get("solver_status"), r.get("selected_algorithm"))
+        elif job["job_type"] == "risk_simulation":
+            metrics = enrich_risk_metrics(metrics)
+        r["metrics"] = metrics
     return {
         "job_id": jid,
         "job_type": job["job_type"],

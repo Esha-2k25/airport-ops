@@ -1,48 +1,22 @@
 import { useState, type ReactNode } from 'react';
-import {
-  Activity,
-  Bell,
-  CalendarClock,
-  Clock,
-  HelpCircle,
-  Menu,
-  Plane,
-  SlidersHorizontal,
-  X,
-} from 'lucide-react';
-import type { Scenario, SectionId } from '../types/api';
+import { Menu, X } from 'lucide-react';
+import type { SectionId } from '../types/api';
 import { BrandMark } from './BrandMark';
 
 interface ShellProps {
   activeSection: SectionId;
   onSelectSection: (id: SectionId) => void;
-  activeScenario: Scenario | null;
-  activeJobsCount: number;
-  unackedAlertsCount: number;
   children: ReactNode;
 }
 
-const NAV_ITEMS: Array<{
-  id: SectionId;
-  label: string;
-  icon: typeof Activity;
-}> = [
-  { id: 'overview', label: 'Overview', icon: Activity },
-  { id: 'aircraft', label: 'Aircraft', icon: Plane },
-  { id: 'plan', label: 'Plan', icon: CalendarClock },
-  { id: 'whatif', label: 'What-if', icon: SlidersHorizontal },
-  { id: 'risk', label: 'Delay risk', icon: Clock },
-  { id: 'activity', label: 'Activity', icon: Bell },
+const TOP_LINKS: Array<{ id: SectionId; label: string }> = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'aircraft', label: 'Aircraft' },
+  { id: 'planner', label: 'Planner' },
+  { id: 'reports', label: 'Reports' },
 ];
 
-export function Shell({
-  activeSection,
-  onSelectSection,
-  activeScenario,
-  activeJobsCount,
-  unackedAlertsCount,
-  children,
-}: ShellProps) {
+export function Shell({ activeSection, onSelectSection, children }: ShellProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const navigate = (id: SectionId) => {
@@ -51,115 +25,100 @@ export function Shell({
   };
 
   return (
-    <div className="app-shell">
-      {mobileOpen && (
-        <div
-          onClick={() => setMobileOpen(false)}
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(19, 35, 52, 0.45)',
-            zIndex: 35,
-          }}
-          aria-hidden="true"
-        />
-      )}
+    <div className="way-shell">
+      <header className="way-topbar">
+        <div className="way-topbar-inner">
+          <div className="way-brand-group">
+            <button
+              type="button"
+              className="way-wordmark"
+              onClick={() => navigate('overview')}
+              aria-label="AirportOps home"
+            >
+              <BrandMark />
+            </button>
 
-      <aside className={`app-rail ${mobileOpen ? 'open' : ''}`} aria-label="Main navigation">
-        <div className="rail-brand-wrap">
-          <BrandMark />
+            <nav className="way-nav" aria-label="Primary navigation">
+              {TOP_LINKS.map((item) => {
+                const isActive = activeSection === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`way-nav-link ${isActive ? 'active' : ''}`}
+                    aria-current={isActive ? 'page' : undefined}
+                    onClick={() => navigate(item.id)}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+
           <button
             type="button"
-            className="mobile-menu-btn"
-            aria-label="Close navigation"
-            onClick={() => setMobileOpen(false)}
-          >
-            <X size={18} strokeWidth={1.75} />
-          </button>
-        </div>
-
-        <nav className="rail-nav" aria-label="Sections">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const isActive = activeSection === item.id;
-            let countText: string | null = null;
-            if (item.id === 'activity') {
-              if (activeJobsCount > 0) countText = `${activeJobsCount} running`;
-              else if (unackedAlertsCount > 0) countText = String(unackedAlertsCount);
-            }
-            return (
-              <button
-                key={item.id}
-                type="button"
-                className={`rail-link ${isActive ? 'active' : ''}`}
-                aria-current={isActive ? 'page' : undefined}
-                onClick={() => navigate(item.id)}
-              >
-                <Icon size={18} strokeWidth={1.75} aria-hidden="true" />
-                <span>{item.label}</span>
-                {countText && <span className="rail-count">{countText}</span>}
-              </button>
-            );
-          })}
-        </nav>
-
-        <div className="rail-footer">
-          <button
-            type="button"
-            className={`rail-link ${activeSection === 'how-it-works' ? 'active' : ''}`}
+            className={`way-help-link way-help-desktop ${activeSection === 'how-it-works' ? 'active' : ''}`}
             aria-current={activeSection === 'how-it-works' ? 'page' : undefined}
             onClick={() => navigate('how-it-works')}
           >
-            <HelpCircle size={18} strokeWidth={1.75} aria-hidden="true" />
-            <span>How this works</span>
+            How this works
           </button>
-        </div>
-      </aside>
 
-      <header className="app-topbar">
-        <div className="topbar-left">
           <button
             type="button"
-            className="mobile-menu-btn"
-            aria-label="Open navigation"
-            onClick={() => setMobileOpen(true)}
+            className="way-mobile-toggle"
+            aria-expanded={mobileOpen}
+            aria-label={mobileOpen ? 'Close menu' : 'Open menu'}
+            onClick={() => setMobileOpen((v) => !v)}
           >
-            <Menu size={18} strokeWidth={1.75} />
+            {mobileOpen ? <X size={18} /> : <Menu size={18} />}
+            <span>Menu</span>
           </button>
-          <span style={{ fontWeight: 600, fontSize: '16px', whiteSpace: 'nowrap' }}>
-            {activeScenario ? activeScenario.name : 'Loading schedule...'}
-          </span>
-          {activeScenario && (
-            <span className="topbar-meta">
-              {activeScenario.metadata_json.summary.turnarounds} aircraft ·{' '}
-              {activeScenario.metadata_json.summary.stands} stands
-            </span>
-          )}
         </div>
 
-        <div className="topbar-right">
-          {activeJobsCount > 0 && (
-            <span style={{ fontSize: '15px', color: 'var(--accent)', fontWeight: 500 }}>
-              Updating plan...
-            </span>
-          )}
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => navigate('activity')}
-            aria-label="Open activity updates"
+        {mobileOpen && (
+          <nav
+            aria-label="Mobile navigation"
+            style={{
+              borderTop: '1px solid var(--border-divider)',
+              padding: '10px 20px 16px 20px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '6px',
+              background: 'var(--bg-surface)',
+            }}
           >
-            <Bell size={16} strokeWidth={1.75} />
-            <span>
-              {unackedAlertsCount > 0 ? `${unackedAlertsCount} updates` : 'Updates'}
-            </span>
-          </button>
-        </div>
+            {TOP_LINKS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className="link-action"
+                style={{
+                  padding: '8px 0',
+                  color: activeSection === item.id ? 'var(--accent)' : 'var(--text-primary)',
+                }}
+                onClick={() => navigate(item.id)}
+              >
+                {item.label}
+              </button>
+            ))}
+            <button
+              type="button"
+              className="link-action"
+              style={{
+                padding: '8px 0',
+                color: activeSection === 'how-it-works' ? 'var(--accent)' : 'var(--text-secondary)',
+              }}
+              onClick={() => navigate('how-it-works')}
+            >
+              How this works
+            </button>
+          </nav>
+        )}
       </header>
 
-      <main className="app-main">
-        <div className="page-container">{children}</div>
-      </main>
+      <main className="way-main">{children}</main>
     </div>
   );
 }

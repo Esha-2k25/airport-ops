@@ -1,0 +1,50 @@
+{
+  "family": "airportops-operations-api",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "256",
+  "memory": "512",
+  "executionRoleArn": "arn:aws:iam::<AWS_ACCOUNT_ID>:role/airportops-ecs-execution-role",
+  "taskRoleArn": "arn:aws:iam::<AWS_ACCOUNT_ID>:role/airportops-operations-api-task-role",
+  "containerDefinitions": [
+    {
+      "name": "operations-api",
+      "image": "<AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/airportops-operations-api:<IMAGE_TAG>",
+      "essential": true,
+      "portMappings": [{"containerPort": 8001, "protocol": "tcp"}],
+      "environment": [
+        {"name": "AWS_REGION", "value": "<AWS_REGION>"},
+        {"name": "DB_HOST", "value": "<RDS_ENDPOINT>"},
+        {"name": "DB_PORT", "value": "5432"},
+        {"name": "DB_NAME", "value": "airportops"},
+        {"name": "DB_SSLMODE", "value": "require"},
+        {"name": "DATA_SOURCE", "value": "s3"},
+        {"name": "DATA_BUCKET", "value": "<DATA_BUCKET>"},
+        {"name": "DATA_PREFIX", "value": "datasets"},
+        {"name": "QUEUE_BACKEND", "value": "sqs"},
+        {"name": "OPT_QUEUE_URL", "value": "<OPT_QUEUE_URL>"},
+        {"name": "RISK_QUEUE_URL", "value": "<RISK_QUEUE_URL>"}
+      ],
+      "secrets": [
+        {"name": "DB_USER", "valueFrom": "<DB_SECRET_ARN>:username::"},
+        {"name": "DB_PASSWORD", "valueFrom": "<DB_SECRET_ARN>:password::"}
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/airportops/operations-api",
+          "awslogs-region": "<AWS_REGION>",
+          "awslogs-stream-prefix": "ecs"
+        }
+      },
+      "healthCheck": {
+        "command": ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health').read()\""],
+        "interval": 15,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 20
+      }
+    }
+  ],
+  "tags": [{"key": "Project", "value": "AirportOps"}]
+}

@@ -14,6 +14,7 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
 import uuid
 
@@ -28,21 +29,29 @@ from engine.disruption import (
 )
 from engine.greedy import greedy_schedule
 from shared.db import get_conn, init_db
-from shared.queue import QUEUE_ANALYTICS_EVENTS, QUEUE_OPTIMIZATION, PostgresQueueAdapter
+from shared.kpis import enrich_schedule_metrics
+from shared.log import log_json
+from shared.queue import (
+    QUEUE_OPTIMIZATION,
+    QueueAdapter,
+    get_queue_adapter,
+)
 from shared.snapshots import capacity_from_json, instance_from_snapshot_tasks
+from shared.worker_runtime import poll_once, reconcile_dlq_jobs, run_worker_loop
 
 
 POLL_INTERVAL_S = float(os.environ.get("WORKER_POLL_INTERVAL_S", "1.0"))
-VISIBILITY_TIMEOUT_S = int(os.environ.get("VISIBILITY_TIMEOUT_S", "180"))
+VISIBILITY_TIMEOUT_S = int(os.environ.get("VISIBILITY_TIMEOUT_S", "30"))
 WORKER_ID = os.environ.get("WORKER_ID", f"opt-{socket.gethostname()}-{os.getpid()}")
 
 SUPPORTED_JOB_TYPES = {"schedule", "bottleneck", "recovery"}
 _STOP = False
 
 
-def _handle_sig(_signum, _frame):
+def _handle_sig(signum, _frame):
     global _STOP
     _STOP = True
+    log_json("optimization_worker", "sigterm_received", worker_id=WORKER_ID, signal=signum)
 
 
 def _persist_result(
@@ -113,18 +122,22 @@ def _execute_job(job: dict) -> tuple[bool, str | None]:
             target_buffer=target_buffer,
             run_cpsat=run_cpsat,
         )
-        metrics = {
-            "profile": profile,
-            "target_buffer": target_buffer,
-            "horizon": horizon,
-            "fallback_used": outcome.fallback_used,
-            "objective": outcome.objective,
-            "bound": outcome.bound,
-            "validation": outcome.validation,
-            "kpis": outcome.kpis,
-            "candidates": outcome.candidates,
-            "error": outcome.error,
-        }
+        metrics = enrich_schedule_metrics(
+            {
+                "profile": profile,
+                "target_buffer": target_buffer,
+                "horizon": horizon,
+                "fallback_used": outcome.fallback_used,
+                "objective": outcome.objective,
+                "bound": outcome.bound,
+                "validation": outcome.validation,
+                "kpis": outcome.kpis,
+                "candidates": outcome.candidates,
+                "error": outcome.error,
+            },
+            solver_status=outcome.solver_status,
+            selected_algorithm=outcome.selected_algorithm,
+        )
         _persist_result(
             job_id=job_id,
             method=outcome.selected_algorithm or "failed",
@@ -226,19 +239,23 @@ def _execute_job(job: dict) -> tuple[bool, str | None]:
         raise ValueError(f"Unsupported disruption_type: {d_type!r}")
 
     outcome = dr.outcome
-    metrics = {
-        "scenario": dr.scenario,
-        "description": dr.description,
-        "disruption": dis,
-        "target_buffer": target_buffer,
-        "fallback_used": outcome.fallback_used,
-        "objective": outcome.objective,
-        "bound": outcome.bound,
-        "validation": outcome.validation,
-        "kpis": outcome.kpis,
-        "candidates": outcome.candidates,
-        "error": outcome.error,
-    }
+    metrics = enrich_schedule_metrics(
+        {
+            "scenario": dr.scenario,
+            "description": dr.description,
+            "disruption": dis,
+            "target_buffer": target_buffer,
+            "fallback_used": outcome.fallback_used,
+            "objective": outcome.objective,
+            "bound": outcome.bound,
+            "validation": outcome.validation,
+            "kpis": outcome.kpis,
+            "candidates": outcome.candidates,
+            "error": outcome.error,
+        },
+        solver_status=outcome.solver_status,
+        selected_algorithm=outcome.selected_algorithm,
+    )
     _persist_result(
         job_id=job_id,
         method="recovery",
@@ -253,98 +270,30 @@ def _execute_job(job: dict) -> tuple[bool, str | None]:
     return outcome.success, outcome.error
 
 
-def process_one(queue: PostgresQueueAdapter) -> bool:
-    msg = queue.claim(QUEUE_OPTIMIZATION, WORKER_ID, visibility_timeout_s=VISIBILITY_TIMEOUT_S)
-    if msg is None:
-        return False
+def process_one(queue: QueueAdapter, sns_client=None) -> bool:
+    worked, _ = poll_once(
+        queue,
+        service_name="optimization_worker",
+        queue_name=QUEUE_OPTIMIZATION,
+        worker_id=WORKER_ID,
+        visibility_timeout_s=VISIBILITY_TIMEOUT_S,
+        execute_fn=_execute_job,
+        stop_flag=lambda: _STOP,
+        sns_client=sns_client,
+    )
+    return worked
 
-    job_id = msg.payload["job_id"]
-    try:
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE jobs
-                    SET status = 'running',
-                        attempts = %s,
-                        worker_id = %s,
-                        started_at = COALESCE(started_at, NOW()),
-                        updated_at = NOW()
-                    WHERE id = %s
-                    RETURNING id::text AS id, scenario_id::text AS scenario_id, job_type,
-                              input_snapshot_json, attempts, max_attempts
-                    """,
-                    (msg.attempts, WORKER_ID, job_id),
-                )
-                job = cur.fetchone()
-            conn.commit()
 
-        if not job:
-            queue.nack(msg.receipt_handle, f"Job {job_id} missing in jobs table")
-            return True
-
-        ok, err = _execute_job(job)
-
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE jobs
-                    SET status = %s,
-                        error_message = %s,
-                        finished_at = NOW(),
-                        updated_at = NOW()
-                    WHERE id = %s
-                    """,
-                    ("succeeded" if ok else "failed", err, job_id),
-                )
-            conn.commit()
-
-        # Publish completion event BEFORE acking optimization queue message
-        queue.enqueue(
-            QUEUE_ANALYTICS_EVENTS,
-            f"job_completed:{job_id}",
-            {
-                "event_type": "job_completed",
-                "job_id": job_id,
-                "scenario_id": job["scenario_id"],
-                "job_type": job["job_type"],
-                "status": "succeeded" if ok else "failed",
-            },
-        )
-        queue.ack(msg.receipt_handle)
-        print(f"[{WORKER_ID}] processed job={job_id} type={job['job_type']} ok={ok}", flush=True)
-    except Exception as exc:
-        err_str = f"{type(exc).__name__}: {exc}"
-        new_q_status = queue.nack(msg.receipt_handle, err_str)
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                if new_q_status == "dead_letter":
-                    cur.execute(
-                        """
-                        UPDATE jobs
-                        SET status = 'failed',
-                            error_message = %s,
-                            finished_at = NOW(),
-                            updated_at = NOW()
-                        WHERE id = %s
-                        """,
-                        (f"Moved to DLQ after max attempts: {err_str}", job_id),
-                    )
-                else:
-                    cur.execute(
-                        """
-                        UPDATE jobs
-                        SET status = 'queued',
-                            error_message = %s,
-                            updated_at = NOW()
-                        WHERE id = %s
-                        """,
-                        (f"Retrying after error: {err_str}", job_id),
-                    )
-            conn.commit()
-        print(f"[{WORKER_ID}] error job={job_id} q_status={new_q_status}: {err_str}", file=sys.stderr, flush=True)
-    return True
+def reconcile_dlq(queue: QueueAdapter, dlq_url: str | None = None, sns_client=None) -> int:
+    return reconcile_dlq_jobs(
+        queue,
+        service_name="optimization_worker",
+        worker_id=WORKER_ID,
+        queue_name=QUEUE_OPTIMIZATION,
+        visibility_timeout_s=VISIBILITY_TIMEOUT_S,
+        dlq_url=dlq_url,
+        sns_client=sns_client,
+    )
 
 
 def main() -> None:
@@ -356,15 +305,22 @@ def main() -> None:
     signal.signal(signal.SIGINT, _handle_sig)
 
     init_db()
-    queue = PostgresQueueAdapter()
-    print(f"[{WORKER_ID}] started; listening on queue={QUEUE_OPTIMIZATION}", flush=True)
+    queue = get_queue_adapter()
+    log_json("optimization_worker", "worker_started", worker_id=WORKER_ID, queue=QUEUE_OPTIMIZATION)
 
-    while not _STOP:
-        worked = process_one(queue)
-        if args.once and not worked:
-            break
-        if not worked:
-            time.sleep(POLL_INTERVAL_S)
+    run_worker_loop(
+        queue,
+        service_name="optimization_worker",
+        queue_name=QUEUE_OPTIMIZATION,
+        worker_id=WORKER_ID,
+        poll_interval_s=POLL_INTERVAL_S,
+        visibility_timeout_s=VISIBILITY_TIMEOUT_S,
+        execute_fn=_execute_job,
+        stop_flag=lambda: _STOP,
+        once=args.once,
+    )
+
+    log_json("optimization_worker", "worker_stopped", worker_id=WORKER_ID)
 
 
 if __name__ == "__main__":

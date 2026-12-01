@@ -1,0 +1,42 @@
+{
+  "family": "airportops-optimization-worker",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "1024",
+  "memory": "2048",
+  "executionRoleArn": "arn:aws:iam::<AWS_ACCOUNT_ID>:role/airportops-ecs-execution-role",
+  "taskRoleArn": "arn:aws:iam::<AWS_ACCOUNT_ID>:role/airportops-opt-worker-task-role",
+  "containerDefinitions": [
+    {
+      "name": "optimization-worker",
+      "image": "<AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/airportops-optimization-worker:<IMAGE_TAG>",
+      "essential": true,
+      "environment": [
+        {"name": "AWS_REGION", "value": "<AWS_REGION>"},
+        {"name": "DB_HOST", "value": "<RDS_ENDPOINT>"},
+        {"name": "DB_PORT", "value": "5432"},
+        {"name": "DB_NAME", "value": "airportops"},
+        {"name": "DB_SSLMODE", "value": "require"},
+        {"name": "QUEUE_BACKEND", "value": "sqs"},
+        {"name": "EVENTS_BACKEND", "value": "sns"},
+        {"name": "OPT_QUEUE_URL", "value": "<OPT_QUEUE_URL>"},
+        {"name": "OPT_DLQ_URL", "value": "<OPT_DLQ_URL>"},
+        {"name": "SNS_TOPIC_ARN", "value": "<SNS_TOPIC_ARN>"},
+        {"name": "VISIBILITY_TIMEOUT_S", "value": "60"}
+      ],
+      "secrets": [
+        {"name": "DB_USER", "valueFrom": "<DB_SECRET_ARN>:username::"},
+        {"name": "DB_PASSWORD", "valueFrom": "<DB_SECRET_ARN>:password::"}
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/airportops/optimization-worker",
+          "awslogs-region": "<AWS_REGION>",
+          "awslogs-stream-prefix": "ecs"
+        }
+      }
+    }
+  ],
+  "tags": [{"key": "Project", "value": "AirportOps"}]
+}

@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: analytics-service
+  namespace: airportops
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: analytics-service
+  template:
+    metadata:
+      labels:
+        app: analytics-service
+    spec:
+      containers:
+        - name: analytics-service
+          image: airportopsproject-analytics_service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8004
+          envFrom:
+            - configMapRef:
+                name: airportops-config
+            - secretRef:
+                name: airportops-db-secret
+          volumeMounts:
+            - name: raw-data
+              mountPath: /app/data/raw
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8004
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8004
+            initialDelaySeconds: 15
+            periodSeconds: 10
+      volumes:
+        - name: raw-data
+          hostPath:
+            path: /run/desktop/mnt/host/d/Esha Profile/Documents/5th sem/Cloud computing/AirportOps Project/data/raw
+            type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: analytics-service
+  namespace: airportops
+spec:
+  selector:
+    app: analytics-service
+  ports:
+    - port: 8004
+      targetPort: 8004

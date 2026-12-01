@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: optimization-worker
+  namespace: airportops
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: optimization-worker
+  template:
+    metadata:
+      labels:
+        app: optimization-worker
+    spec:
+      containers:
+        - name: optimization-worker
+          image: airportopsproject-optimization_worker:latest
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: airportops-config
+            - secretRef:
+                name: airportops-db-secret
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"

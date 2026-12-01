@@ -75,6 +75,13 @@ export const api = {
   ensureDemoScenario: () =>
     request<Scenario & { created: boolean }>('/api/operations/scenarios/ensure-demo', { method: 'POST' }, 30000),
 
+  runAllAnalyses: (scenarioId: string) =>
+    request<{ scenario_id: string; queued: Array<{ job_id: string; job_type: string }>; skipped: Array<{ job_type: string }> }>(
+      `/api/operations/scenarios/${scenarioId}/run-all`,
+      { method: 'POST' },
+      30000
+    ),
+
   listScenarios: () => request<{ scenarios: Scenario[] }>('/api/operations/scenarios'),
 
   importScenario: (payload: {

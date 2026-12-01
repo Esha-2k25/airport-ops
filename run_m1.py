@@ -47,6 +47,7 @@ def run_benchmark(
     risk_runs: int,
     seed: int,
     results_dir: str,
+    repeat: int = 1,
 ) -> dict:
     os.makedirs(results_dir, exist_ok=True)
     all_results = {}
@@ -92,31 +93,73 @@ def run_benchmark(
     horizon = compute_default_horizon(inst)
 
     sched_results = {}
+    bench_profiles = {}
+    import statistics
+
     for profile in profiles:
         cap = CAPACITY_PROFILES[profile]
-        print(f"\n  Profile: {profile}")
+        print(f"\n  Profile: {profile} (repeats={repeat})")
         print(describe_profile(profile))
 
-        outcome = solve_schedule(
-            inst=inst,
-            capacity=cap,
-            horizon=horizon,
-            cp_starts=cp_starts,
-            time_limit_sec=cpsat_time,
-            profile_name=profile,
-            run_cpsat=True,
-        )
-        g_cand = outcome.candidates["greedy"]
-        c_cand = outcome.candidates["cpsat"]
+        rep_cpsat_tards = []
+        rep_bounds = []
+        rep_times = []
+        rep_greedy = None
+        last_outcome = None
 
-        print(f"\n  [GREEDY] time={g_cand['runtime_s']:.3f}s  tardiness={g_cand['total_tardiness']}  "
-              f"late={g_cand['num_late']}  valid={g_cand['validation']['passed']}")
-        print(f"  [CP-SAT] status={c_cand['solver_status']}  obj={c_cand['objective']}  bound={c_cand['bound']}  "
-              f"time={c_cand['runtime_s']:.3f}s  tardiness={c_cand['total_tardiness']}  "
-              f"late={c_cand['num_late']}  valid={c_cand['validation']['passed']}")
-        print(f"  -> Selected: {outcome.selected_algorithm} (success={outcome.success}, fallback={outcome.fallback_used})")
+        for r_idx in range(1, repeat + 1):
+            outcome = solve_schedule(
+                inst=inst,
+                capacity=cap,
+                horizon=horizon,
+                cp_starts=cp_starts,
+                time_limit_sec=cpsat_time,
+                profile_name=profile,
+                run_cpsat=True,
+            )
+            last_outcome = outcome
+            g_cand = outcome.candidates["greedy"]
+            c_cand = outcome.candidates["cpsat"]
+            rep_greedy = g_cand["total_tardiness"]
 
-        sched_results[profile] = outcome.to_dict(include_intervals=False)
+            c_tard = c_cand["total_tardiness"] if c_cand and c_cand.get("total_tardiness") is not None else outcome.kpis["total_orig_tardiness"]
+            rep_cpsat_tards.append(c_tard)
+            if c_cand and c_cand.get("bound") is not None:
+                rep_bounds.append(int(c_cand["bound"]))
+            rep_times.append(float(c_cand["runtime_s"] if c_cand else outcome.runtime_s))
+
+            print(
+                f"\n  [Run {r_idx}/{repeat} | GREEDY] time={g_cand['runtime_s']:.3f}s  tardiness={g_cand['total_tardiness']}  "
+                f"late={g_cand['num_late']}  valid={g_cand['validation']['passed']}"
+            )
+            print(
+                f"  [Run {r_idx}/{repeat} | CP-SAT] status={c_cand['solver_status']}  obj={c_cand['objective']}  bound={c_cand['bound']}  "
+                f"time={c_cand['runtime_s']:.3f}s  tardiness={c_cand['total_tardiness']}  "
+                f"late={c_cand['num_late']}  valid={c_cand['validation']['passed']}"
+            )
+            print(f"  -> Selected: {outcome.selected_algorithm} (success={outcome.success}, fallback={outcome.fallback_used})")
+
+        best_val = min(rep_cpsat_tards)
+        med_val = statistics.median(rep_cpsat_tards)
+        worst_val = max(rep_cpsat_tards)
+        proven_bound = max(rep_bounds) if rep_bounds else None
+        med_time = round(statistics.median(rep_times), 3)
+        pct_better = round(((rep_greedy - med_val) / rep_greedy) * 100.0, 2) if rep_greedy else 0.0
+
+        bench_profiles[profile] = {
+            "repeats": repeat,
+            "greedy_total": rep_greedy,
+            "cpsat_runs": rep_cpsat_tards,
+            "cpsat_best": best_val,
+            "cpsat_median": med_val,
+            "cpsat_worst": worst_val,
+            "proven_lower_bound": proven_bound,
+            "unavoidable_minimum": cp_summary["sum_lb_tardiness_min"],
+            "percent_better_median": pct_better,
+            "median_runtime_s": med_time,
+            "mean_runtime_s": round(statistics.mean(rep_times), 3),
+        }
+        sched_results[profile] = last_outcome.to_dict(include_intervals=False)
 
     all_results["scheduling"] = sched_results
 
@@ -199,11 +242,51 @@ def run_benchmark(
 
     all_results["risk_simulation"] = risk_results
 
-    # ── Save results ───────────────────────────────────────────────────────
+    # ── Save results & benchmark summary ───────────────────────────────────
     out_path = os.path.join(results_dir, "m1_results.json")
     with open(out_path, "w") as f:
         json.dump(all_results, f, indent=2, default=str)
     print(f"\n\nResults saved to: {out_path}")
+
+    summary_payload = {
+        "csv": os.path.basename(csv_path),
+        "cpsat_time_limit_s": cpsat_time,
+        "repeat": repeat,
+        "unavoidable_minimum": cp_summary["sum_lb_tardiness_min"],
+        "unreachable_targets": cp_summary["unreachable_targets"],
+        "total_turnarounds": cp_summary["total_turnarounds_with_pushback"],
+        "profiles": bench_profiles,
+        "risk_simulation": {
+            lvl: {
+                "requested_runs": rdata["requested_runs"],
+                "valid_runs": rdata["valid_runs"],
+                "failed_runs": rdata["failed_runs"],
+                "seed": rdata["seed"],
+                "elapsed_s": round(rdata["elapsed_s"], 3),
+                "mean_prob_late": rdata["aggregate"]["mean_prob_late"],
+                "nominal_total_tardiness": rdata["aggregate"]["nominal_total_tardiness"],
+                "total_mean_tardiness": rdata["aggregate"]["total_mean_tardiness"],
+                "total_mean_additional_tardiness_vs_nominal": rdata["aggregate"]["total_mean_additional_tardiness_vs_nominal"],
+            }
+            for lvl, rdata in risk_results.items()
+        },
+    }
+    bench_path = os.path.join(results_dir, "benchmark_summary.json")
+    with open(bench_path, "w") as f:
+        json.dump(summary_payload, f, indent=2)
+
+    md_lines = [
+        "| Profile | Greedy total | CP-SAT best | CP-SAT median | CP-SAT worst | Proven lower bound | Unavoidable min | % better (median) | Median runtime (s) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for prof, b in bench_profiles.items():
+        md_lines.append(
+            f"| {prof} | {b['greedy_total']} | {b['cpsat_best']} | {b['cpsat_median']} | "
+            f"{b['cpsat_worst']} | {b['proven_lower_bound'] if b['proven_lower_bound'] is not None else '—'} | "
+            f"{b['unavoidable_minimum']} | {b['percent_better_median']:.2f}% | {b['median_runtime_s']:.2f}s |"
+        )
+    print("\n" + "\n".join(md_lines))
+    print(f"Benchmark summary saved to: {bench_path}")
 
     return all_results
 
@@ -244,6 +327,7 @@ def main() -> None:
     parser.add_argument("--cpsat-time", type=float, default=15.0)
     parser.add_argument("--risk-runs", type=int, default=500)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--results-dir", default="results")
     args = parser.parse_args()
 
@@ -257,6 +341,7 @@ def main() -> None:
         risk_runs=args.risk_runs,
         seed=args.seed,
         results_dir=args.results_dir,
+        repeat=args.repeat,
     )
 
 

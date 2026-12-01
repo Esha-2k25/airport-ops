@@ -1,29 +1,31 @@
 import { useEffect, useState } from 'react';
-import { CalendarClock, Clock, Plane, SlidersHorizontal } from 'lucide-react';
+import { ArrowRight, Check, Play } from 'lucide-react';
 import { api } from '../api/client';
-import type { AlertItem, JobRecord, OverviewResponse, Scenario, SectionId } from '../types/api';
-import { formatTimestamp } from '../utils/domain';
-import { formatUserError, toPlainText } from '../utils/plainText';
+import type { JobRecord, OverviewResponse, PlannerTabId, Scenario, SectionId } from '../types/api';
+import { formatLastRun, formatUserError, plainResourceName } from '../utils/plainText';
 
 interface OverviewPageProps {
   activeScenario: Scenario | null;
   jobs: JobRecord[];
-  alerts: AlertItem[];
+  onRefreshFeed: () => Promise<void>;
   onRunDefaultJob: (jobType: 'schedule' | 'bottleneck' | 'risk_simulation') => Promise<string | null>;
-  submittingType: string | null;
+  onOpenPlannerTab: (tab: PlannerTabId) => void;
   onNavigate: (section: SectionId) => void;
+  submittingType: string | null;
 }
 
 export function OverviewPage({
   activeScenario,
   jobs,
-  alerts,
+  onRefreshFeed,
   onRunDefaultJob,
-  submittingType,
+  onOpenPlannerTab,
   onNavigate,
+  submittingType,
 }: OverviewPageProps) {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [runningAll, setRunningAll] = useState(false);
 
   const succeededCount = jobs.filter((j) => j.status === 'succeeded').length;
   const activeCount = jobs.filter((j) => j.status === 'queued' || j.status === 'running').length;
@@ -50,44 +52,105 @@ export function OverviewPage({
 
   if (!activeScenario) {
     return (
-      <div className="empty-state">
-        <strong>Loading airport plan...</strong>
-        <span>Preparing aircraft schedules and service teams.</span>
+      <div>
+        <h1 className="page-headline">Loading airport plan...</h1>
       </div>
     );
   }
 
   const summary = activeScenario.metadata_json.summary;
   const latestSched = overview?.latest_results?.schedule;
+  const latestBn = overview?.latest_results?.bottleneck;
+  const latestRisk = overview?.latest_results?.risk_simulation;
+
   const schedLateCount = latestSched?.kpis?.num_late as number | undefined;
   const schedDelay = latestSched?.kpis?.total_orig_tardiness as number | undefined;
-  const onTimeCount =
-    schedLateCount !== undefined ? Math.max(0, summary.turnarounds - schedLateCount) : undefined;
+  const topBn = latestBn?.top_bottlenecks?.[0];
+  const atRiskCount = latestRisk?.aggregate?.at_risk_count as number | undefined;
+  const extraRiskMin = latestRisk?.aggregate?.total_mean_additional_tardiness_vs_nominal as number | undefined;
 
-  const triggerQuickAction = async (jobType: 'schedule' | 'bottleneck' | 'risk_simulation') => {
+  const schedJob = jobs.find((j) => j.job_type === 'schedule' && j.status === 'succeeded');
+  const bnJob = jobs.find((j) => j.job_type === 'bottleneck' && j.status === 'succeeded');
+  const riskJob = jobs.find((j) => j.job_type === 'risk_simulation' && j.status === 'succeeded');
+
+  const latestTimestamps = [schedJob?.finished_at, bnJob?.finished_at, riskJob?.finished_at].filter(
+    Boolean
+  ) as string[];
+  const lastUpdatedIso = latestTimestamps.sort().reverse()[0];
+
+  const nothingHasRun = !latestSched && !latestBn && !latestRisk;
+  const nextUndoneStep: 2 | 3 | 4 | null = !latestSched
+    ? 2
+    : !latestBn
+      ? 3
+      : !latestRisk
+        ? 4
+        : null;
+
+  const handleRunAll = async () => {
+    setErrorMsg(null);
+    setRunningAll(true);
+    try {
+      await api.runAllAnalyses(activeScenario.id);
+      await onRefreshFeed();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to start full analysis');
+    } finally {
+      setRunningAll(false);
+    }
+  };
+
+  const handleRunSingle = async (jt: 'schedule' | 'bottleneck' | 'risk_simulation') => {
     setErrorMsg(null);
     try {
-      await onRunDefaultJob(jobType);
+      await onRunDefaultJob(jt);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Request failed');
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to start calculation');
     }
   };
 
   const formattedError = errorMsg ? formatUserError(errorMsg) : null;
 
-  const headlineSentence =
+  const headline =
     schedLateCount !== undefined
-      ? `${summary.turnarounds} aircraft need servicing; ${schedLateCount} will leave late with current equipment.`
-      : `${summary.turnarounds} aircraft need servicing across ${summary.stands} parking stands.`;
+      ? `${summary.turnarounds} aircraft need servicing. With current equipment, ${schedLateCount} will leave late.`
+      : `${summary.turnarounds} aircraft need servicing across ${summary.stands} stands.`;
 
   return (
     <>
-      <div className="page-header">
+      <header className="page-head">
         <div>
-          <h1 className="page-title">Overview</h1>
-          <p className="page-subtitle">{headlineSentence}</p>
+          <h1 className="page-headline">{headline}</h1>
         </div>
-      </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '8px' }}>
+          {nothingHasRun ? (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={runningAll || activeCount > 0}
+              onClick={() => void handleRunAll()}
+            >
+              <Play size={16} />
+              {runningAll || activeCount > 0 ? 'Running the full analysis...' : 'Run the full analysis'}
+            </button>
+          ) : (
+            <div className="last-run-bar">
+              <span>
+                Last run: <span className="time-col">{formatLastRun(lastUpdatedIso)}</span>
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={runningAll || activeCount > 0 || submittingType !== null}
+                onClick={() => void handleRunAll()}
+              >
+                Re-run
+              </button>
+            </div>
+          )}
+        </div>
+      </header>
 
       {formattedError && (
         <div className="error-card" role="alert">
@@ -97,141 +160,162 @@ export function OverviewPage({
         </div>
       )}
 
-      {activeCount > 0 && (
-        <div className="progress-strip" role="status">
-          Updating your plan ({activeCount} calculation{activeCount > 1 ? 's' : ''} in progress)...
+      {(activeCount > 0 || runningAll) && (
+        <div className="progress-line" role="status">
+          Working through the schedule, equipment checks, and delay risk ({activeCount || 1} active)...
         </div>
       )}
 
-      {/* 4 Clear Action Buttons */}
-      <section aria-label="Quick actions" className="action-row">
-        <button
-          type="button"
-          className="action-tile action-tile-primary"
-          disabled={submittingType !== null}
-          onClick={() => void triggerQuickAction('schedule')}
-        >
-          <CalendarClock size={20} strokeWidth={1.75} />
-          <strong style={{ fontSize: '16px' }}>
-            {submittingType === 'schedule' ? 'Starting...' : 'Build best plan'}
-          </strong>
-          <span style={{ fontSize: '14px', color: '#DCE7F3' }}>
-            Reduce delays by reordering ground tasks
-          </span>
-        </button>
-
-        <button
-          type="button"
-          className="action-tile"
-          disabled={submittingType !== null}
-          onClick={() => onNavigate('whatif')}
-        >
-          <SlidersHorizontal size={20} strokeWidth={1.75} style={{ color: 'var(--accent)' }} />
-          <strong style={{ fontSize: '16px' }}>Test a change</strong>
-          <span style={{ fontSize: '14px', color: 'var(--text-secondary)' }}>
-            Try extra trucks or handle a delay
-          </span>
-        </button>
-
-        <button
-          type="button"
-          className="action-tile"
-          disabled={submittingType !== null}
-          onClick={() => void triggerQuickAction('risk_simulation')}
-        >
-          <Clock size={20} strokeWidth={1.75} style={{ color: 'var(--accent)' }} />
-          <strong style={{ fontSize: '16px' }}>Check delay risk</strong>
-          <span style={{ fontSize: '14px', color: 'var(--text-secondary)' }}>
-            See which flights are most fragile
-          </span>
-        </button>
-
-        <button
-          type="button"
-          className="action-tile"
-          onClick={() => onNavigate('aircraft')}
-        >
-          <Plane size={20} strokeWidth={1.75} style={{ color: 'var(--accent)' }} />
-          <strong style={{ fontSize: '16px' }}>Inspect aircraft</strong>
-          <span style={{ fontSize: '14px', color: 'var(--text-secondary)' }}>
-            View stands and servicing steps
-          </span>
-        </button>
-      </section>
-
-      {/* Max 3 Headline Numbers */}
-      <section className="metric-strip" aria-label="Key numbers">
-        <div className="metric-cell">
-          <span className="metric-label">Aircraft today</span>
-          <span className="metric-value">{summary.turnarounds}</span>
-          <span className="metric-detail">{summary.stands} assigned parking stands</span>
-        </div>
-
-        <div className="metric-cell">
-          <span className="metric-label">Leaving late</span>
-          <span className="metric-value">
-            {schedLateCount !== undefined ? schedLateCount : '—'}
-          </span>
-          <span className="metric-detail">
-            {onTimeCount !== undefined
-              ? `${onTimeCount} leave on or before target`
-              : 'Build best plan to calculate'}
-          </span>
-        </div>
-
-        <div className="metric-cell">
-          <span className="metric-label">Combined late minutes</span>
-          <span className="metric-value">
-            {schedDelay !== undefined ? `${schedDelay} min` : '—'}
-          </span>
-          <span className="metric-detail">
-            {latestSched
-              ? 'Total minutes past target across all flights'
-              : 'Click "Build best plan" above'}
-          </span>
-        </div>
-      </section>
-
-      {/* Recent Plain-Language Updates */}
-      <section className="panel">
-        <div className="panel-header">
-          <h2 className="panel-title">Latest updates</h2>
-          <button type="button" className="btn btn-sm" onClick={() => onNavigate('plan')}>
-            View plan timeline
-          </button>
-        </div>
-
-        {alerts.length === 0 ? (
-          <p style={{ margin: 0, color: 'var(--text-secondary)' }}>
-            No updates yet. Run any action above to see a plain summary here.
-          </p>
-        ) : (
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Summary</th>
-                  <th className="right">Time</th>
-                </tr>
-              </thead>
-              <tbody>
-                {alerts.slice(0, 4).map((al) => (
-                  <tr key={al.id}>
-                    <td>
-                      <div style={{ fontWeight: 600 }}>{toPlainText(al.title)}</div>
-                      <div style={{ fontSize: '15px', color: 'var(--text-secondary)' }}>
-                        {toPlainText(al.message)}
-                      </div>
-                    </td>
-                    <td className="right time-col" style={{ color: 'var(--text-muted)', fontSize: '14px' }}>
-                      {formatTimestamp(al.created_at)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+      {/* 4-step guide in ONE horizontal row */}
+      <section aria-label="Four-step workflow" className="step-row">
+        {/* Step 1: Look at the aircraft */}
+        <div className="step-cell">
+          <div>
+            <div className="step-kicker">
+              <Check size={16} style={{ color: 'var(--success)' }} aria-hidden="true" />
+              Step 1
+            </div>
+            <h2 className="step-heading">Look at the aircraft</h2>
+            <p className="step-summary">
+              {summary.turnarounds} aircraft and {summary.tasks} servicing steps are ready across{' '}
+              {summary.stands} stands.
+            </p>
           </div>
-        )}
+          <div>
+            <button type="button" className="link-action" onClick={() => onNavigate('aircraft')}>
+              View <ArrowRight size={16} />
+            </button>
+          </div>
+        </div>
+
+        {/* Step 2: Build the best plan */}
+        <div className="step-cell">
+          <div>
+            <div className="step-kicker">
+              {latestSched && <Check size={16} style={{ color: 'var(--success)' }} aria-hidden="true" />}
+              Step 2
+            </div>
+            <h2 className="step-heading">Build the best plan</h2>
+            <p className="step-summary">
+              {latestSched
+                ? `${schedLateCount} aircraft leave late (${schedDelay} combined late minutes).`
+                : 'Reorder ground tasks to cut departure delays.'}
+            </p>
+          </div>
+          <div>
+            {latestSched ? (
+              <button type="button" className="link-action" onClick={() => onOpenPlannerTab('best-plan')}>
+                View <ArrowRight size={16} />
+              </button>
+            ) : !nothingHasRun && nextUndoneStep === 2 ? (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={submittingType !== null}
+                onClick={() => void handleRunSingle('schedule')}
+              >
+                Build best plan
+              </button>
+            ) : (
+              <span style={{ fontSize: '15px', color: 'var(--text-muted)' }}>Waiting to run</span>
+            )}
+          </div>
+        </div>
+
+        {/* Step 3: Test a change */}
+        <div className="step-cell">
+          <div>
+            <div className="step-kicker">
+              {latestBn && <Check size={16} style={{ color: 'var(--success)' }} aria-hidden="true" />}
+              Step 3
+            </div>
+            <h2 className="step-heading">Test a change</h2>
+            <p className="step-summary">
+              {latestBn
+                ? topBn && topBn.delta_tardiness < 0
+                  ? `Adding 1 ${plainResourceName(topBn.sp, topBn.resource_type)} saves ${Math.abs(topBn.delta_tardiness)} minutes.`
+                  : 'Checked all teams; no single extra vehicle cuts delays.'
+                : 'See which extra vehicle helps or test a delay.'}
+            </p>
+          </div>
+          <div>
+            {latestBn ? (
+              <button type="button" className="link-action" onClick={() => onOpenPlannerTab('what-if')}>
+                View <ArrowRight size={16} />
+              </button>
+            ) : !nothingHasRun && nextUndoneStep === 3 ? (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={submittingType !== null}
+                onClick={() => void handleRunSingle('bottleneck')}
+              >
+                Check equipment
+              </button>
+            ) : (
+              <span style={{ fontSize: '15px', color: 'var(--text-muted)' }}>Waiting to run</span>
+            )}
+          </div>
+        </div>
+
+        {/* Step 4: Check delay risk */}
+        <div className="step-cell">
+          <div>
+            <div className="step-kicker">
+              {latestRisk && <Check size={16} style={{ color: 'var(--success)' }} aria-hidden="true" />}
+              Step 4
+            </div>
+            <h2 className="step-heading">Check delay risk</h2>
+            <p className="step-summary">
+              {latestRisk
+                ? `${atRiskCount ?? 0} on-time aircraft are likely to slip when times vary.`
+                : 'Test how small task delays affect departures.'}
+            </p>
+          </div>
+          <div>
+            {latestRisk ? (
+              <button type="button" className="link-action" onClick={() => onOpenPlannerTab('delay-risk')}>
+                View <ArrowRight size={16} />
+              </button>
+            ) : !nothingHasRun && nextUndoneStep === 4 ? (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={submittingType !== null}
+                onClick={() => void handleRunSingle('risk_simulation')}
+              >
+                Check delay risk
+              </button>
+            ) : (
+              <span style={{ fontSize: '15px', color: 'var(--text-muted)' }}>Waiting to run</span>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* 3 plain-sentence findings (no metric cards, no table) */}
+      <section className="section-block" aria-label="Key findings">
+        <h2 className="section-title">What stands out</h2>
+
+        <p style={{ margin: 0, paddingBottom: '14px', borderBottom: '1px solid var(--border-divider)' }}>
+          {latestSched
+            ? `Scheduling tasks smartly leaves ${schedLateCount} of ${summary.turnarounds} aircraft behind target (${schedDelay} combined late minutes).`
+            : 'Click "Run the full analysis" above to build today’s servicing plan, check extra equipment, and test delay risks.'}
+        </p>
+
+        <p style={{ margin: 0, paddingBottom: '14px', borderBottom: '1px solid var(--border-divider)' }}>
+          {latestBn
+            ? topBn && topBn.delta_tardiness < 0
+              ? `The single strongest equipment upgrade is adding one ${plainResourceName(topBn.sp, topBn.resource_type)}, cutting ${Math.abs(topBn.delta_tardiness)} late minutes.`
+              : 'Adding one extra truck or crew to any team did not lower total late minutes.'
+            : 'Once equipment options finish running, the single vehicle upgrade that cuts delays most will appear here.'}
+        </p>
+
+        <p style={{ margin: 0 }}>
+          {latestRisk
+            ? `Under everyday arrival and servicing variations, ${atRiskCount ?? 0} aircraft that look on time will slip past target in most runs, adding ${extraRiskMin !== undefined ? `+${Math.round(extraRiskMin)}` : 'extra'} expected late minutes overall.`
+            : 'Delay risk checks will highlight flights that look fine on paper but slip when tasks run slightly long.'}
+        </p>
       </section>
     </>
   );

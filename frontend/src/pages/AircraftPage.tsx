@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
-import { AlertCircle, Search } from 'lucide-react';
 import { api } from '../api/client';
 import { ApronIllustration } from '../components/ApronIllustration';
+import { SingleAircraftTimeline } from '../components/SingleAircraftTimeline';
 import type {
   JobRecord,
   PerPushbackKPI,
@@ -10,7 +10,7 @@ import type {
   TaskRow,
   TurnaroundRow,
 } from '../types/api';
-import { aircraftLabel, RESOURCE_TYPE_LABELS } from '../utils/domain';
+import { aircraftStandLabel, formatUserError } from '../utils/plainText';
 
 interface AircraftPageProps {
   activeScenario: Scenario | null;
@@ -20,14 +20,14 @@ interface AircraftPageProps {
 export function AircraftPage({ activeScenario, jobs }: AircraftPageProps) {
   const [turnarounds, setTurnarounds] = useState<TurnaroundRow[]>([]);
   const [tasks, setTasks] = useState<TaskRow[]>([]);
-  const [intervalsByTask, setIntervalsByTask] = useState<Map<number, TaskInterval>>(new Map());
-  const [pushbackByTa, setPushbackByTa] = useState<Map<number, PerPushbackKPI>>(new Map());
+  const [intervalsByTa, setIntervalsByTa] = useState<Map<number, TaskInterval[]>>(new Map());
+  const [pbByTa, setPbByTa] = useState<Map<number, PerPushbackKPI>>(new Map());
   const [search, setSearch] = useState('');
   const [selectedTaId, setSelectedTaId] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const latestSucceededSchedId = useMemo(
+  const latestSchedId = useMemo(
     () => jobs.find((j) => j.job_type === 'schedule' && j.status === 'succeeded')?.id ?? '',
     [jobs]
   );
@@ -40,7 +40,7 @@ export function AircraftPage({ activeScenario, jobs }: AircraftPageProps) {
     }
     let cancelled = false;
     setLoading(true);
-    setError(null);
+    setErrorMsg(null);
     Promise.all([api.getTurnarounds(activeScenario.id), api.getTasks(activeScenario.id)])
       .then(([taResp, taskResp]) => {
         if (cancelled) return;
@@ -51,7 +51,7 @@ export function AircraftPage({ activeScenario, jobs }: AircraftPageProps) {
         }
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'Unable to load aircraft data');
+        if (!cancelled) setErrorMsg(err instanceof Error ? err.message : 'Unable to load aircraft');
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -62,34 +62,47 @@ export function AircraftPage({ activeScenario, jobs }: AircraftPageProps) {
   }, [activeScenario?.id]);
 
   useEffect(() => {
-    if (!latestSucceededSchedId) {
-      setIntervalsByTask(new Map());
-      setPushbackByTa(new Map());
+    if (!latestSchedId) {
+      setIntervalsByTa(new Map());
+      setPbByTa(new Map());
       return;
     }
     let cancelled = false;
     api
-      .getJobResults(latestSucceededSchedId, true)
+      .getJobResults(latestSchedId, true)
       .then((res) => {
         if (cancelled) return;
         const r0 = res.results?.[0];
-        const ivMap = new Map<number, TaskInterval>();
-        (r0?.intervals ?? []).forEach((iv) => ivMap.set(iv.task_id, iv));
+        const map = new Map<number, TaskInterval[]>();
+        (r0?.intervals ?? []).forEach((iv) => {
+          const list = map.get(iv.turnaround_id) ?? [];
+          list.push(iv);
+          map.set(iv.turnaround_id, list);
+        });
         const pbMap = new Map<number, PerPushbackKPI>();
         ((r0?.metrics?.kpis?.per_pushback ?? []) as PerPushbackKPI[]).forEach((p) => pbMap.set(p.ta_id, p));
-        setIntervalsByTask(ivMap);
-        setPushbackByTa(pbMap);
+        setIntervalsByTa(map);
+        setPbByTa(pbMap);
       })
       .catch(() => {
         if (!cancelled) {
-          setIntervalsByTask(new Map());
-          setPushbackByTa(new Map());
+          setIntervalsByTa(new Map());
+          setPbByTa(new Map());
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [latestSucceededSchedId]);
+  }, [latestSchedId]);
+
+  const filteredTurnarounds = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return turnarounds;
+    return turnarounds.filter((t) => {
+      const lbl = aircraftStandLabel(t.turnaround_id, t.stand_id).toLowerCase();
+      return lbl.includes(q) || String(t.turnaround_id) === q || String(t.stand_id) === q;
+    });
+  }, [turnarounds, search]);
 
   const tasksByTa = useMemo(() => {
     const map = new Map<number, TaskRow[]>();
@@ -98,253 +111,159 @@ export function AircraftPage({ activeScenario, jobs }: AircraftPageProps) {
       list.push(t);
       map.set(t.turnaround_id, list);
     });
-    map.forEach((list) => list.sort((a, b) => a.op_id - b.op_id));
     return map;
   }, [tasks]);
 
-  const filteredTurnarounds = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return turnarounds;
-    return turnarounds.filter((t) => {
-      const label = aircraftLabel(t.turnaround_id).toLowerCase();
-      return (
-        label.includes(q) ||
-        String(t.turnaround_id) === q ||
-        `stand ${t.stand_id}`.includes(q) ||
-        String(t.stand_id) === q
-      );
+  const selectedTa = turnarounds.find((t) => t.turnaround_id === selectedTaId) ?? null;
+  const selectedPb = selectedTa ? pbByTa.get(selectedTa.turnaround_id) : undefined;
+  const selectedIntervals: TaskInterval[] = useMemo(() => {
+    if (!selectedTa) return [];
+    const scheduled = intervalsByTa.get(selectedTa.turnaround_id);
+    if (scheduled && scheduled.length > 0) return scheduled;
+    // Fallback before plan runs: earliest feasible start per task
+    let cursor = selectedTa.sibt;
+    return (tasksByTa.get(selectedTa.turnaround_id) ?? []).map((t) => {
+      const s = t.is_pushback ? selectedTa.cp_pushback_start : Math.max(t.sibt, cursor);
+      const e = s + t.duration;
+      if (!t.is_pushback) cursor = e;
+      return {
+        task_id: t.op_id,
+        turnaround_id: t.turnaround_id,
+        stand_id: t.stand_id,
+        name: t.operation_name,
+        sp: t.sp,
+        resource_type: t.resource_type,
+        required_units: t.required_units,
+        release: t.sibt,
+        target: t.sobt,
+        duration: t.duration,
+        start: s,
+        finish: e,
+        is_pushback: t.is_pushback,
+      };
     });
-  }, [turnarounds, search]);
+  }, [selectedTa, intervalsByTa, tasksByTa]);
 
-  const selectedTa = turnarounds.find((t) => t.turnaround_id === selectedTaId) ?? filteredTurnarounds[0] ?? null;
-  const selectedTasks = selectedTa ? tasksByTa.get(selectedTa.turnaround_id) ?? [] : [];
-  const selectedPb = selectedTa ? pushbackByTa.get(selectedTa.turnaround_id) : undefined;
-
-  // Build predecessor lookup per task within selected aircraft
-  const predecessorsByTask = useMemo(() => {
-    const preds = new Map<number, string[]>();
-    const nameMap = new Map<number, string>();
-    selectedTasks.forEach((t) => nameMap.set(t.op_id, t.operation_name));
-    selectedTasks.forEach((t) => {
-      t.successors.forEach((succId) => {
-        const list = preds.get(succId) ?? [];
-        list.push(nameMap.get(t.op_id) ?? `Task ${t.op_id}`);
-        preds.set(succId, list);
-      });
-    });
-    return preds;
-  }, [selectedTasks]);
-
-  if (!activeScenario) {
-    return (
-      <div className="empty-state">
-        <strong>Loading aircraft data...</strong>
-      </div>
-    );
-  }
+  const formattedError = errorMsg ? formatUserError(errorMsg) : null;
 
   return (
     <>
-      <div className="page-header">
+      <header className="page-head">
         <div>
-          <h1 className="page-title">Aircraft &amp; Ground Services</h1>
+          <h1 className="page-headline">Aircraft</h1>
           <p className="page-subtitle">
-            Browse every arriving aircraft, its assigned parking stand, departure target, and required servicing steps before push-back.
+            Choose an aircraft on the left to view its parking stand, departure times, and servicing steps.
           </p>
         </div>
-      </div>
+      </header>
 
-      {error && (
-        <div className="notice danger" role="alert">
-          <AlertCircle size={16} strokeWidth={1.5} />
-          <span>{error}</span>
+      {formattedError && (
+        <div className="error-card" role="alert">
+          <strong>What happened: {formattedError.whatHappened}</strong>
+          <span>Why: {formattedError.why}</span>
+          <span>What to do: {formattedError.whatToDo}</span>
         </div>
       )}
 
-      <ApronIllustration />
-
-      <div className="split-equal">
-        {/* Searchable Aircraft Table */}
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <h2 className="panel-title">Arriving aircraft ({filteredTurnarounds.length})</h2>
-              <span className="panel-meta">Click any row to inspect its ground services and dependencies</span>
-            </div>
-            <div style={{ position: 'relative' }}>
-              <Search
-                size={14}
-                strokeWidth={1.5}
-                style={{ position: 'absolute', left: '10px', top: '9px', color: 'var(--text-muted)' }}
-                aria-hidden="true"
-              />
-              <input
-                type="search"
-                aria-label="Search aircraft or stand"
-                placeholder="Search aircraft or stand"
-                className="input input-sm"
-                style={{ paddingLeft: '30px', width: '200px' }}
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-              />
-            </div>
+      <div className="split-aircraft">
+        {/* Searchable List */}
+        <div>
+          <div style={{ marginBottom: '12px' }}>
+            <label htmlFor="ac-search" className="field-label" style={{ display: 'block', marginBottom: '6px' }}>
+              Find aircraft or stand
+            </label>
+            <input
+              id="ac-search"
+              type="search"
+              className="input"
+              style={{ width: '100%' }}
+              placeholder="e.g. Aircraft 01 or Stand 5"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
           </div>
 
-          {loading ? (
-            <div style={{ padding: '20px', color: 'var(--text-secondary)' }}>Loading aircraft records...</div>
-          ) : filteredTurnarounds.length === 0 ? (
-            <div className="empty-state" style={{ padding: '24px' }}>
-              <span>No aircraft match &ldquo;{search}&rdquo;.</span>
-            </div>
-          ) : (
-            <div className="table-wrap" style={{ maxHeight: '520px', overflowY: 'auto' }}>
-              <table className="data-table compact">
-                <thead>
-                  <tr>
-                    <th>Aircraft</th>
-                    <th className="right">Stand</th>
-                    <th className="right">Earliest</th>
-                    <th className="right">Target</th>
-                    <th className="right">Tasks</th>
-                    <th className="right">Planned</th>
-                    <th className="right">Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredTurnarounds.map((ta) => {
-                    const count = (tasksByTa.get(ta.turnaround_id) ?? []).length;
-                    const pb = pushbackByTa.get(ta.turnaround_id);
-                    const isSelected = selectedTa?.turnaround_id === ta.turnaround_id;
-                    return (
-                      <tr
-                        key={ta.turnaround_id}
-                        className={isSelected ? 'selected' : ''}
-                        style={{ cursor: 'pointer' }}
-                        onClick={() => setSelectedTaId(ta.turnaround_id)}
-                      >
-                        <td style={{ fontWeight: 600 }}>{aircraftLabel(ta.turnaround_id)}</td>
-                        <td className="right mono">Stand {ta.stand_id}</td>
-                        <td className="right mono">{ta.sibt} min</td>
-                        <td className="right mono">{ta.original_sobt} min</td>
-                        <td className="right mono">{count}</td>
-                        <td className="right mono">{pb ? `${pb.P} min` : '—'}</td>
-                        <td className="right">
-                          {pb ? (
-                            <span className={`status-tag ${pb.orig_tardiness > 0 ? 'warn' : 'ok'}`}>
-                              {pb.orig_tardiness > 0 ? `+${pb.orig_tardiness} min` : 'On time'}
-                            </span>
-                          ) : (
-                            <span className="panel-meta">Not run</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
+          <div
+            style={{
+              maxHeight: '520px',
+              overflowY: 'auto',
+              borderTop: '1px solid var(--border-divider)',
+            }}
+          >
+            {loading ? (
+              <p style={{ color: 'var(--text-secondary)' }}>Loading aircraft...</p>
+            ) : filteredTurnarounds.length === 0 ? (
+              <p style={{ color: 'var(--text-secondary)' }}>No aircraft match your search.</p>
+            ) : (
+              filteredTurnarounds.map((t) => {
+                const pb = pbByTa.get(t.turnaround_id);
+                const isSelected = selectedTaId === t.turnaround_id;
+                return (
+                  <button
+                    key={t.turnaround_id}
+                    type="button"
+                    className={`list-row-btn ${isSelected ? 'active' : ''}`}
+                    onClick={() => setSelectedTaId(t.turnaround_id)}
+                  >
+                    <span style={{ fontWeight: isSelected ? 600 : 500 }}>
+                      {aircraftStandLabel(t.turnaround_id, t.stand_id)}
+                    </span>
+                    <span className="time-col" style={{ fontSize: '14px', color: 'var(--text-secondary)' }}>
+                      {pb
+                        ? pb.orig_tardiness > 0
+                          ? `+${pb.orig_tardiness}m`
+                          : 'On time'
+                        : `${t.original_sobt}m`}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
 
-        {/* Selected Aircraft Ground Services */}
-        <section className="panel">
+        {/* Selected Aircraft Detail + Simple Timeline + Small Illustration */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
           {!selectedTa ? (
-            <div className="empty-state">
-              <span>Select an aircraft on the left to inspect its servicing requirements.</span>
-            </div>
+            <p style={{ color: 'var(--text-secondary)' }}>Select an aircraft from the list.</p>
           ) : (
             <>
-              <div className="panel-header">
-                <div>
-                  <h2 className="panel-title">{aircraftLabel(selectedTa.turnaround_id)}</h2>
-                  <span className="panel-meta">
-                    Stand {selectedTa.stand_id} · Benchmark turnaround #{selectedTa.turnaround_id} · Push-back op #{selectedTa.pushback_op_id}
+              <div style={{ borderBottom: '1px solid var(--border-divider)', paddingBottom: '16px' }}>
+                <h2 className="section-title">
+                  {aircraftStandLabel(selectedTa.turnaround_id, selectedTa.stand_id)}
+                </h2>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '28px', marginTop: '10px', fontSize: '16px' }}>
+                  <span>
+                    Target departure:{' '}
+                    <strong className="time-col">{selectedTa.original_sobt} min</strong>
                   </span>
-                </div>
-                {selectedPb ? (
-                  <span className={`status-tag ${selectedPb.orig_tardiness > 0 ? 'warn' : 'ok'}`}>
-                    {selectedPb.orig_tardiness > 0
-                      ? `Delayed +${selectedPb.orig_tardiness} min`
-                      : 'Meets departure target'}
+                  <span>
+                    {selectedPb ? 'Planned departure' : 'Earliest possible departure'}:{' '}
+                    <strong className="time-col">
+                      {selectedPb ? `${selectedPb.P} min` : `${selectedTa.cp_pushback_start} min`}
+                    </strong>
                   </span>
-                ) : (
-                  <span className="status-tag">
-                    Min time needed: {selectedTa.cp_pushback_start} min
-                  </span>
-                )}
-              </div>
-
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-                  gap: '8px',
-                  marginBottom: '12px',
-                  padding: '10px 12px',
-                  borderRadius: 'var(--radius-sm)',
-                  background: 'var(--bg-subtle)',
-                  fontSize: '12.5px',
-                }}
-              >
-                <div>
-                  <span style={{ color: 'var(--text-muted)', display: 'block' }}>Arrival window</span>
-                  <strong className="mono">{selectedTa.sibt} min</strong>
-                </div>
-                <div>
-                  <span style={{ color: 'var(--text-muted)', display: 'block' }}>Target push-back</span>
-                  <strong className="mono">{selectedTa.original_sobt} min</strong>
-                </div>
-                <div>
-                  <span style={{ color: 'var(--text-muted)', display: 'block' }}>
-                    {selectedPb ? 'Scheduled push-back' : 'Theoretical earliest'}
-                  </span>
-                  <strong className="mono">
-                    {selectedPb ? `${selectedPb.P} min` : `${selectedTa.cp_pushback_start} min`}
-                  </strong>
+                  {selectedPb && (
+                    <span
+                      style={{
+                        fontWeight: 600,
+                        color: selectedPb.orig_tardiness > 0 ? 'var(--warn-text)' : 'var(--success)',
+                      }}
+                    >
+                      {selectedPb.orig_tardiness > 0
+                        ? `Late by ${selectedPb.orig_tardiness} min`
+                        : 'Meets target departure'}
+                    </span>
+                  )}
                 </div>
               </div>
 
-              <div className="table-wrap" style={{ maxHeight: '420px', overflowY: 'auto', overflowX: 'auto' }}>
-                <table className="data-table compact">
-                  <thead>
-                    <tr>
-                      <th>Ground service</th>
-                      <th className="right">Duration</th>
-                      <th>Provider</th>
-                      <th>Equipment</th>
-                      <th>Preceded by</th>
-                      <th className="right">Scheduled</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {selectedTasks.map((t) => {
-                      const preds = predecessorsByTask.get(t.op_id) ?? [];
-                      const iv = intervalsByTask.get(t.op_id);
-                      const eqLabel =
-                        t.resource_type === 0 || t.required_units === 0
-                          ? 'None'
-                          : `${t.required_units} × ${RESOURCE_TYPE_LABELS[t.resource_type]}`;
-                      return (
-                        <tr key={t.op_id}>
-                          <td style={{ fontWeight: t.is_pushback ? 600 : 500 }}>{t.operation_name}</td>
-                          <td className="right mono">{t.duration} min</td>
-                          <td className="mono">P{t.sp}</td>
-                          <td style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>{eqLabel}</td>
-                          <td style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-                            {preds.length > 0 ? preds.join(', ') : 'Arrival'}
-                          </td>
-                          <td className="right mono">
-                            {iv ? `${iv.start}–${iv.finish}m` : '—'}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+              <SingleAircraftTimeline tasks={selectedIntervals} pushback={selectedPb} />
+
+              <ApronIllustration />
             </>
           )}
-        </section>
+        </div>
       </div>
     </>
   );

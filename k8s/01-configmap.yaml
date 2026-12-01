@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: airportops-config
+  namespace: airportops
+data:
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_NAME: airportops
+  DB_SSLMODE: disable
+  DATA_SOURCE: local
+  DATA_ROOT: /app/data/raw
+  WORKER_POLL_INTERVAL_S: "1.0"
+  VISIBILITY_TIMEOUT_S: "30"
+  QUEUE_BACKEND: postgres
+  EVENTS_BACKEND: postgres
+  REPORT_BACKEND: local
+  NGINX_MODE: compose
+  OPERATIONS_UPSTREAM: operations-api.airportops.svc.cluster.local:8001
+  ANALYTICS_UPSTREAM: analytics-service.airportops.svc.cluster.local:8004

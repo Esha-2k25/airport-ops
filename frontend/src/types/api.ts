@@ -1,11 +1,11 @@
 export type SectionId =
   | 'overview'
   | 'aircraft'
-  | 'plan'
-  | 'whatif'
-  | 'risk'
-  | 'activity'
+  | 'planner'
+  | 'reports'
   | 'how-it-works';
+
+export type PlannerTabId = 'best-plan' | 'what-if' | 'delay-risk';
 
 export interface ScenarioConfig {
   profile: string;
@@ -185,6 +185,9 @@ export interface ScheduleKPIs {
   target_buffer: number;
   total_adjusted_tardiness: number;
   num_adjusted_late: number;
+  solver_bound?: number | null;
+  gap_minutes?: number | null;
+  gap_pct?: number | null;
   per_pushback: PerPushbackKPI[];
 }
 
@@ -233,6 +236,8 @@ export interface RiskAggregate {
   nominal_total_tardiness: number;
   nominal_num_late: number;
   target_buffer: number;
+  already_late_count?: number;
+  at_risk_count?: number;
 }
 
 export interface JobResultItem {

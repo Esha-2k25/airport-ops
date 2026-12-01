@@ -1,3 +1,4 @@
 ortools==9.10.4067
 numpy==1.26.4
 psycopg[binary]==3.2.3
+boto3==1.35.99
