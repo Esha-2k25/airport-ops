@@ -78,7 +78,7 @@ class _InMemoryCursor:
             if row and row["status"] == "running" and row["worker_id"] == wid:
                 row["updated_at"] = now
         elif "UPDATE jobs SET status = %s, error_message = %s" in s:
-            status, err, jid = params
+            status, err, jid = params[0], params[1], params[-1]
             row = jobs.get(jid)
             if row and row["status"] not in ("succeeded", "failed"):
                 row["status"] = status

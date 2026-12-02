@@ -1,27 +1,59 @@
-# AirportOps Design Specification (Airport Wayfinding Signage)
+﻿# System Design
 
-## Visual Direction
-Flat, high-contrast airport wayfinding signage design built for a first-time visitor with zero aviation or operations-research background.
+## Application Architecture
 
-- **Canvas background:** `#F6F5F1` (warm off-white matte)
-- **Elevated / active strip:** `#FFFFFF` (flat, `box-shadow: none`)
-- **Primary ink:** `#1B1F24` (WCAG AAA on `#F6F5F1`)
-- **Secondary ink:** `#4B535E` (WCAG AA+ on `#F6F5F1`)
-- **Divider hairline:** `1px solid #D9D5CA` (replaces boxed SaaS cards and shadows)
-- **Single Accent:** `#0B4F8A` (deep aviation blue; hover `#083C6A`)
-- **Semantic Status:**
-  - Warning / Late indicator: `#C77700` (bars and graphical markers); dark amber `#8B4D00` for WCAG AA small text on `#F6F5F1`
-  - Success / Completed: `#2F7D4F` (WCAG AA on `#F6F5F1`)
-  - Error: `#B02A37` (used only for genuine actionable errors)
+AirportOps contains five independently containerized application components:
 
-## Typography
-- **Primary Font:** `Public Sans` (`@fontsource/public-sans`)
-- **Body size:** `16px` (`1rem`, `line-height: 1.55`)
-- **Page headline sentence:** `28px–32px` (`1.875rem`), weight `600`, tight tracking `-0.02em`
-- **Tabular numerals:** Applied exclusively to time columns (`.time-col`) using `IBM Plex Mono` (`400`/`500`)
+- Frontend
+- Operations API
+- Analytics Service
+- Optimization Worker
+- Risk Worker
 
-## Layout & Restraint
-- **Top Bar Navigation:** Slim `60px` flat strip with left wordmark (`AirportOps`), 4 links (`Overview`, `Aircraft`, `Planner`, `Reports`), and right text link (`How this works`). No left sidebar, no notification bell, no counters.
-- **No SaaS card grids, no boxed KPI rows, no colored pills per table row, and no drop shadows.**
-- **One plain-language sentence max under each page title; zero banners or disclaimers outside `How this works`.**
-- **Technical parameters, identifiers, and mathematical terms appear exclusively inside collapsed `<details>` (`Technical details`) blocks.**
+## Local Environment
+
+Docker Compose runs the five application services and PostgreSQL.
+
+Local background processing uses a PostgreSQL-backed queue adapter.
+The application uses local dataset and report storage.
+
+Local Kubernetes manifests provide an additional orchestration environment.
+
+## AWS Environment
+
+The final cloud deployment uses:
+
+- ECS Fargate for the frontend and two APIs.
+- EKS on EC2 for optimization and risk workers.
+- ECR for versioned container images.
+- Application Load Balancer for HTTP routing.
+- SQS for asynchronous jobs.
+- SNS for completion events.
+- RDS PostgreSQL for persistent application state.
+- S3 for datasets and report exports.
+- IAM and EKS Pod Identity for AWS permissions.
+- Secrets Manager for database credentials.
+- CloudWatch for ECS logs and infrastructure monitoring.
+
+## Job Lifecycle
+
+1. The Operations API validates a request.
+2. Job parameters and an immutable snapshot are stored in PostgreSQL.
+3. A message is sent to the appropriate job queue.
+4. A computational worker processes and validates the result.
+5. Results are persisted in PostgreSQL.
+6. A completion event is published for analytics processing.
+7. The frontend retrieves completed results through the APIs.
+
+Weather simulation is executed directly by the Operations API.
+
+## Deployment Security
+
+AWS credentials and database passwords must not be committed.
+
+Use environment configuration, IAM roles, Pod Identity and managed secrets.
+
+Account-specific AWS resource identifiers must be configured separately
+from reusable deployment templates.
+
+The academic demonstration is not a production-hardened airport system.

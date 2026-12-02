@@ -12,6 +12,7 @@ import json
 import os
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query
@@ -20,8 +21,10 @@ from pydantic import BaseModel, Field
 from engine.config import CAPACITY_PROFILES, compute_default_horizon
 from engine.critical_path import compute_critical_path, critical_path_summary, pushback_cp_metrics
 from engine.loader import find_csv, instance_summary, load_csv, parse_instance
+from engine.weather_sim import WEATHER_PRESETS, run_weather_capacity_simulation
 from shared.dataset_store import resolve_data_root
 from shared.db import get_conn, init_db
+from shared.fingerprint import compute_job_fingerprint
 from shared.kpis import enrich_risk_metrics, enrich_schedule_metrics
 from shared.log import log_json
 from shared.queue import QUEUE_OPTIMIZATION, QUEUE_RISK, get_queue_adapter
@@ -39,15 +42,23 @@ queue = get_queue_adapter()
 
 
 DEMO_SCENARIO_NAME = "Airport Operations Demo"
+CALIBRATED_SCENARIO_NAME = "Airport Operations Hub"
 DEMO_SOURCE_FILENAME = "FPE.csv"
 
 
-def _ensure_demo_scenario_sync() -> dict:
-    """Idempotently ensure the default Airport Operations Demo scenario exists."""
+def _seed_scenario_sync(
+    scenario_name: str,
+    *,
+    sobt_shift: int = 0,
+    is_demo: bool = True,
+    is_primary: bool = False,
+    capacity_overrides: Optional[Dict[str, int]] = None,
+) -> dict:
+    """Idempotently ensure a named airport scenario exists."""
+    lock_key = 742019 + (sobt_shift * 31)
     with get_conn() as conn:
         with conn.cursor() as cur:
-            # Advisory lock prevents duplicate creation under concurrent requests
-            cur.execute("SELECT pg_advisory_xact_lock(742019)")
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
             cur.execute(
                 """
                 SELECT id::text AS id, name, source_filename, version, config_json, metadata_json, created_at
@@ -55,11 +66,10 @@ def _ensure_demo_scenario_sync() -> dict:
                 WHERE name = %s AND version = 1
                 LIMIT 1
                 """,
-                (DEMO_SCENARIO_NAME,),
+                (scenario_name,),
             )
             existing = cur.fetchone()
             if existing:
-                # Demo hygiene: ensure Demo never retains stale failed jobs or their alerts
                 cur.execute(
                     "DELETE FROM alerts WHERE job_id IN (SELECT id FROM jobs WHERE scenario_id = %s AND status = 'failed')",
                     (existing["id"],),
@@ -73,8 +83,14 @@ def _ensure_demo_scenario_sync() -> dict:
 
     csv_path = find_csv(DATA_ROOT, DEMO_SOURCE_FILENAME)
     rows = load_csv(csv_path)
+    if sobt_shift != 0:
+        rows = [
+            {**r, "SOBT/TOBT": str(int(r["SOBT/TOBT"]) + int(sobt_shift))}
+            for r in rows
+        ]
     inst = parse_instance(rows)
-    cap = build_snapshot_capacity(inst, "default", None)
+    ov_clean = dict(capacity_overrides or {})
+    cap = build_snapshot_capacity(inst, "default", ov_clean or None)
     cp_starts = compute_critical_path(inst)
     cp_metrics = pushback_cp_metrics(inst, cp_starts)
     cp_by_ta = {m["ta_id"]: m for m in cp_metrics}
@@ -84,7 +100,7 @@ def _ensure_demo_scenario_sync() -> dict:
     scenario_id = str(uuid.uuid4())
     config_json = {
         "profile": "default",
-        "capacity_overrides": {},
+        "capacity_overrides": ov_clean,
         "capacity": capacity_to_json(cap),
         "target_buffer": 0,
         "default_horizon": horizon,
@@ -92,12 +108,13 @@ def _ensure_demo_scenario_sync() -> dict:
     metadata_json = {
         "summary": summary,
         "critical_path": cp_summary,
-        "is_demo": True,
+        "is_demo": is_demo,
+        "is_primary": is_primary,
     }
 
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(742019)")
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
             cur.execute(
                 """
                 SELECT id::text AS id, name, source_filename, version, config_json, metadata_json, created_at
@@ -105,19 +122,10 @@ def _ensure_demo_scenario_sync() -> dict:
                 WHERE name = %s AND version = 1
                 LIMIT 1
                 """,
-                (DEMO_SCENARIO_NAME,),
+                (scenario_name,),
             )
             existing = cur.fetchone()
             if existing:
-                # Demo hygiene: ensure Demo never retains stale failed jobs or their alerts
-                cur.execute(
-                    "DELETE FROM alerts WHERE job_id IN (SELECT id FROM jobs WHERE scenario_id = %s AND status = 'failed')",
-                    (existing["id"],),
-                )
-                cur.execute(
-                    "DELETE FROM jobs WHERE scenario_id = %s AND status = 'failed'",
-                    (existing["id"],),
-                )
                 conn.commit()
                 return {**existing, "created": False}
 
@@ -126,7 +134,7 @@ def _ensure_demo_scenario_sync() -> dict:
                 INSERT INTO scenarios (id, name, source_filename, version, config_json, metadata_json)
                 VALUES (%s, %s, %s, 1, %s::jsonb, %s::jsonb)
                 """,
-                (scenario_id, DEMO_SCENARIO_NAME, DEMO_SOURCE_FILENAME, json.dumps(config_json), json.dumps(metadata_json)),
+                (scenario_id, scenario_name, DEMO_SOURCE_FILENAME, json.dumps(config_json), json.dumps(metadata_json)),
             )
             ta_rows = [
                 (
@@ -179,6 +187,17 @@ def _ensure_demo_scenario_sync() -> dict:
     return {**created_row, "created": True}
 
 
+def _ensure_demo_scenario_sync() -> dict:
+    _seed_scenario_sync(
+        CALIBRATED_SCENARIO_NAME,
+        sobt_shift=20,
+        is_demo=False,
+        is_primary=True,
+        capacity_overrides={"2:1": 2, "4:3": 1, "2:4": 1, "3:4": 1, "4:1": 2},
+    )
+    return _seed_scenario_sync(DEMO_SCENARIO_NAME, sobt_shift=0, is_demo=True, is_primary=False)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global DATA_ROOT
@@ -223,21 +242,56 @@ class DisruptionCreateRequest(BaseModel):
 
 class JobSubmitRequest(BaseModel):
     scenario_id: str
-    job_type: Literal["schedule", "bottleneck", "recovery", "risk_simulation"]
+    job_type: Literal[
+        "schedule",
+        "bottleneck",
+        "recovery",
+        "risk_simulation",
+        "equipment_change",
+        "weather_capacity",
+    ]
     profile: Optional[str] = None
     capacity_overrides: Optional[Dict[str, int]] = None
-    target_buffer: Optional[int] = None
+    target_buffer: Optional[int] = Field(default=None, ge=0, le=120)
     horizon: Optional[int] = None
-    time_limit_sec: float = Field(default=15.0, gt=0.0, le=300.0)
+    time_limit_sec: float = Field(default=15.0, gt=0.0, le=120.0)
     run_cpsat: bool = True
+    # Caching & session linkage
+    use_cache: bool = True
+    force_rerun: bool = False
+    session_id: Optional[str] = None
+    sim_time: int = Field(default=0, ge=0)
+    frozen: Optional[List[Dict[str, Any]]] = None
     # For recovery jobs
     disruption_id: Optional[str] = None
     disruption: Optional[DisruptionCreateRequest] = None
+    # For equipment_change & weather_capacity jobs
+    equipment_delta: Optional[Dict[str, Any]] = None
+    weather_policy: Optional[Dict[str, Any]] = None
     # For risk_simulation jobs
     uncertainty_level: Literal["medium", "high"] = "medium"
     n_runs: int = Field(default=500, ge=1, le=5000)
-    seed: int = 42
+    seed: int = Field(default=42, ge=0)
+    baseline_mode: Literal["greedy", "selected"] = "greedy"
     batch_key: str = "main"
+
+
+class SessionCreateRequest(BaseModel):
+    scenario_id: str
+    name: str = Field(default="Normal Operations", min_length=1, max_length=100)
+
+
+class SessionControlRequest(BaseModel):
+    action: Literal["start", "pause", "reset", "set_speed", "apply_plan", "apply_weather", "record_event"]
+    expected_revision: Optional[int] = None
+    clock_rate: Optional[float] = Field(default=None, ge=0.5, le=30.0)
+    sim_time_override: Optional[float] = Field(default=None, ge=0.0)
+    job_id: Optional[str] = None
+    applied_method: Optional[str] = None
+    applied_label: Optional[str] = None
+    weather_policy: Optional[Dict[str, Any]] = None
+    stand_config: Optional[Dict[str, Any]] = None
+    event: Optional[Dict[str, Any]] = None
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -287,20 +341,22 @@ def _validate_disruption_against_tasks(inst, d_type: str, params: Dict[str, Any]
     """Reject impossible disruption parameters cleanly (HTTP 422)."""
     if d_type == "fuel_shortage":
         sp = int(params.get("provider", 2))
+        rt = int(params.get("resource_type", 4))
         new_cap = int(params.get("new_capacity", 1))
+        equip_name, action_verb = _EQUIP_PLAIN_META.get(rt, ("equipment unit", "be serviced"))
         max_req = max(
-            (t.required_units for t in inst.tasks.values() if t.sp == sp and t.resource_type == 4),
+            (t.required_units for t in inst.tasks.values() if t.sp == sp and t.resource_type == rt),
             default=0,
         )
         if max_req > 0 and new_cap <= 0:
             raise HTTPException(
                 status_code=422,
-                detail=f"Provider {sp} would have no fuel vehicle, so its aircraft could not be refuelled. Keep at least {max_req}.",
+                detail=f"Team {sp} would have no {equip_name}, so its aircraft could not {action_verb}. Keep at least {max_req}.",
             )
         if max_req > 0 and new_cap < max_req:
             raise HTTPException(
                 status_code=422,
-                detail=f"Provider {sp} needs at least {max_req} fuel vehicle(s) to refuel an aircraft (got {new_cap}).",
+                detail=f"Team {sp} needs at least {max_req} {equip_name}(s) for a task (got {new_cap}).",
             )
     elif d_type == "longer_task":
         extra = int(params.get("extra_duration", 10))
@@ -814,7 +870,62 @@ def submit_job(req: JobSubmitRequest):
         )
 
         queue_name = QUEUE_RISK if req.job_type == "risk_simulation" else QUEUE_OPTIMIZATION
+        risk_cfg = {
+            "uncertainty_level": req.uncertainty_level,
+            "n_runs": req.n_runs,
+            "seed": req.seed,
+            "baseline_mode": req.baseline_mode,
+            "batch_key": req.batch_key,
+        } if req.job_type == "risk_simulation" else None
+        fp = compute_job_fingerprint(
+            scenario_id=sid,
+            scenario_version=int(scenario["version"]),
+            job_type=req.job_type,
+            profile=profile,
+            capacity=capacity_to_json(cap),
+            horizon=horizon,
+            target_buffer=target_buffer,
+            time_limit_sec=req.time_limit_sec,
+            run_cpsat=req.run_cpsat,
+            disruption=disruption_payload,
+            risk=risk_cfg,
+            weather_policy=req.weather_policy,
+            equipment_delta=req.equipment_delta,
+            sim_time=req.sim_time,
+            frozen_count=len(req.frozen or []),
+        )
+
+        # Check active duplicate or compatible cached succeeded run
+        statuses_to_check = ("queued", "running", "succeeded") if (req.use_cache and not req.force_rerun) else ("queued", "running")
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id::text AS id, status
+                FROM jobs
+                WHERE scenario_id = %s
+                  AND job_type = %s
+                  AND fingerprint = %s
+                  AND status = ANY(%s::text[])
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (sid, req.job_type, fp, list(statuses_to_check)),
+            )
+            hit = cur.fetchone()
+        if hit:
+            return {
+                "job_id": hit["id"],
+                "scenario_id": sid,
+                "job_type": req.job_type,
+                "queue_name": queue_name,
+                "status": hit["status"],
+                "cached": hit["status"] == "succeeded",
+                "deduplicated": True,
+                "fingerprint": fp,
+            }
+
         job_id = str(uuid.uuid4())
+        session_uid = _validate_uuid(req.session_id, "session_id") if req.session_id else None
 
         snapshot = {
             "scenario_id": sid,
@@ -829,22 +940,19 @@ def submit_job(req: JobSubmitRequest):
             "time_limit_sec": req.time_limit_sec,
             "run_cpsat": req.run_cpsat,
             "disruption": disruption_payload,
-            "risk": {
-                "uncertainty_level": req.uncertainty_level,
-                "n_runs": req.n_runs,
-                "seed": req.seed,
-                "batch_key": req.batch_key,
-            } if req.job_type == "risk_simulation" else None,
+            "equipment_delta": req.equipment_delta,
+            "weather_policy": req.weather_policy,
+            "risk": risk_cfg,
             "tasks": task_dicts,
         }
 
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO jobs (id, scenario_id, job_type, queue_name, input_snapshot_json, status)
-                VALUES (%s, %s, %s, %s, %s::jsonb, 'queued')
+                INSERT INTO jobs (id, scenario_id, job_type, queue_name, input_snapshot_json, status, fingerprint, session_id)
+                VALUES (%s, %s, %s, %s, %s::jsonb, 'queued', %s, %s)
                 """,
-                (job_id, sid, req.job_type, queue_name, json.dumps(snapshot)),
+                (job_id, sid, req.job_type, queue_name, json.dumps(snapshot), fp, session_uid),
             )
         conn.commit()
 
@@ -882,34 +990,29 @@ def submit_job(req: JobSubmitRequest):
         "job_type": req.job_type,
         "queue_name": queue_name,
         "status": "queued",
+        "cached": False,
+        "fingerprint": fp,
     }
 
 
 @app.post("/api/operations/scenarios/{scenario_id}/run-all", status_code=202)
-def run_all_default_analyses(scenario_id: str):
+def run_all_default_analyses(scenario_id: str, force: bool = Query(default=False)):
     """
     Queue schedule, equipment check (bottleneck), and delay risk simulation (500 runs, medium, seed 42)
-    in order, skipping any type that already has a succeeded job in this scenario.
+    in order, reusing exact fingerprint-matched succeeded results unless `force=true`.
     """
     sid = _validate_uuid(scenario_id, "scenario_id")
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id FROM scenarios WHERE id = %s", (sid,))
-            if not cur.fetchone():
+            cur.execute("SELECT config_json FROM scenarios WHERE id = %s", (sid,))
+            sc_row = cur.fetchone()
+            if not sc_row:
                 raise HTTPException(status_code=404, detail="Scenario not found")
-            cur.execute(
-                """
-                SELECT id::text AS id, job_type
-                FROM jobs
-                WHERE scenario_id = %s AND status = 'succeeded'
-                ORDER BY created_at DESC
-                """,
-                (sid,),
-            )
-            existing = {}
-            for r in cur.fetchall():
-                if r["job_type"] not in existing:
-                    existing[r["job_type"]] = r["id"]
+            sc_cfg = sc_row["config_json"] or {}
+
+    prof = sc_cfg.get("profile", "default")
+    ov = dict(sc_cfg.get("capacity_overrides", {}))
+    buf = int(sc_cfg.get("target_buffer", 0) or 0)
 
     queued = []
     skipped = []
@@ -917,36 +1020,40 @@ def run_all_default_analyses(scenario_id: str):
         JobSubmitRequest(
             scenario_id=sid,
             job_type="schedule",
-            profile="default",
-            capacity_overrides={},
-            target_buffer=0,
+            profile=prof,
+            capacity_overrides=ov,
+            target_buffer=buf,
             time_limit_sec=15.0,
             run_cpsat=True,
+            force_rerun=force,
         ),
         JobSubmitRequest(
             scenario_id=sid,
             job_type="bottleneck",
-            profile="default",
-            capacity_overrides={},
-            target_buffer=0,
+            profile=prof,
+            capacity_overrides=ov,
+            target_buffer=buf,
+            force_rerun=force,
         ),
         JobSubmitRequest(
             scenario_id=sid,
             job_type="risk_simulation",
-            profile="default",
-            capacity_overrides={},
-            target_buffer=0,
+            profile=prof,
+            capacity_overrides=ov,
+            target_buffer=buf,
             uncertainty_level="medium",
             n_runs=500,
             seed=42,
             batch_key="medium_s42_500",
+            force_rerun=force,
         ),
     ]
     for req in specs:
-        if req.job_type in existing:
-            skipped.append({"job_type": req.job_type, "existing_job_id": existing[req.job_type]})
+        res = submit_job(req)
+        if res.get("cached"):
+            skipped.append({"job_type": req.job_type, "existing_job_id": res["job_id"]})
         else:
-            queued.append(submit_job(req))
+            queued.append(res)
 
     return {"scenario_id": sid, "queued": queued, "skipped": skipped}
 
@@ -976,6 +1083,13 @@ def list_jobs(
                 f"""
                 SELECT id::text AS id, scenario_id::text AS scenario_id, job_type, queue_name,
                        status, attempts, max_attempts, worker_id, error_message,
+                       fingerprint, progress_json AS progress, session_id::text AS session_id,
+                       input_snapshot_json->>'profile' AS profile,
+                       (input_snapshot_json->>'target_buffer')::int AS target_buffer,
+                       input_snapshot_json->'disruption'->>'name' AS disruption_name,
+                       input_snapshot_json->'risk'->>'uncertainty_level' AS uncertainty_level,
+                       (input_snapshot_json->'risk'->>'n_runs')::int AS n_runs,
+                       (input_snapshot_json->'risk'->>'seed')::int AS seed,
                        created_at, started_at, finished_at, updated_at
                 FROM jobs
                 {where}
@@ -1053,3 +1167,323 @@ def get_job_results(job_id: str, include_intervals: bool = Query(default=True)):
         "error_message": job["error_message"],
         "results": rows,
     }
+
+
+# ── Weather & Stand Capacity Deterministic Simulator ─────────────────────────
+
+class WeatherSimRequest(BaseModel):
+    weather_type: str = "dense_fog"
+    hold_start: int = Field(default=45, ge=0, le=600)
+    hold_duration: int = Field(default=60, ge=0, le=300)
+    service_multiplier: float = Field(default=1.15, ge=0.8, le=2.5)
+    usable_stands: int = Field(default=52, ge=10, le=200)
+    overflow_stands: int = Field(default=6, ge=0, le=100)
+    extra_arrivals: int = Field(default=3, ge=0, le=20)
+    target_buffer: int = Field(default=0, ge=0, le=120)
+
+
+@app.get("/api/operations/weather-presets")
+def get_weather_presets():
+    return {"presets": WEATHER_PRESETS}
+
+
+@app.post("/api/operations/scenarios/{scenario_id}/weather-simulate")
+def simulate_weather_capacity(scenario_id: str, req: WeatherSimRequest):
+    sid = _validate_uuid(scenario_id, "scenario_id")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT config_json FROM scenarios WHERE id = %s", (sid,))
+            sc = cur.fetchone()
+            if not sc:
+                raise HTTPException(status_code=404, detail="Scenario not found")
+            task_dicts = _load_scenario_tasks_from_db(conn, sid)
+
+    inst = instance_from_snapshot_tasks(task_dicts)
+    sc_cfg = sc["config_json"]
+    cap = build_snapshot_capacity(inst, sc_cfg.get("profile", "default"), sc_cfg.get("capacity_overrides"))
+    horizon = int(sc_cfg.get("default_horizon", compute_default_horizon(inst)))
+    res = run_weather_capacity_simulation(
+        inst,
+        cap,
+        horizon,
+        weather_type=req.weather_type,
+        hold_start=req.hold_start,
+        hold_duration=req.hold_duration,
+        service_multiplier=req.service_multiplier,
+        usable_stands=req.usable_stands,
+        overflow_stands=req.overflow_stands,
+        extra_arrivals=req.extra_arrivals,
+        target_buffer=req.target_buffer,
+    )
+    if not res.get("success"):
+        raise HTTPException(status_code=422, detail=res.get("error", "Weather simulation infeasible"))
+    return {"scenario_id": sid, "simulation": res}
+
+
+# ── Simulation Sessions (Clock + Applied Plan Persistence) ───────────────────
+
+def _compute_sim_time_now(row: dict) -> float:
+    base = float(row.get("clock_anchor_sim_min") or 0.0)
+    if row.get("clock_state") != "running" or not row.get("clock_anchor_wall"):
+        return round(base, 2)
+    wall = row["clock_anchor_wall"]
+    if isinstance(wall, str):
+        wall = datetime.fromisoformat(wall)
+    elapsed_s = max(0.0, (datetime.now(timezone.utc) - wall).total_seconds())
+    rate = float(row.get("clock_rate") or 1.0)
+    return round(base + elapsed_s * rate, 2)
+
+
+def _serialize_session(row: dict, events: Optional[list] = None) -> dict:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "scenario_id": row["scenario_id"],
+        "revision": int(row["revision"]),
+        "applied_job_id": row["applied_job_id"],
+        "applied_method": row["applied_method"],
+        "applied_label": row["applied_label"],
+        "applied_config": row["applied_config_json"],
+        "clock_state": row["clock_state"],
+        "clock_rate": float(row["clock_rate"]),
+        "sim_time_now": _compute_sim_time_now(row),
+        "weather_policy": row["weather_policy_json"],
+        "stand_config": row["stand_config_json"],
+        "events": events or [],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _record_session_event(cur, session_id: str, dedup_key: str, sim_time: float, event_type: str, title: str, detail: str = "") -> None:
+    cur.execute(
+        """
+        INSERT INTO session_events (id, session_id, dedup_key, sim_time, event_type, title, detail)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (session_id, dedup_key) DO NOTHING
+        """,
+        (str(uuid.uuid4()), session_id, dedup_key, float(sim_time), event_type, title, detail),
+    )
+
+
+@app.get("/api/operations/sessions")
+def list_or_ensure_sessions(scenario_id: str):
+    sid = _validate_uuid(scenario_id, "scenario_id")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM scenarios WHERE id = %s", (sid,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="Scenario not found")
+            cur.execute(
+                """
+                SELECT id::text AS id, name, scenario_id::text AS scenario_id, revision,
+                       applied_job_id::text AS applied_job_id, applied_method, applied_label,
+                       applied_config_json, clock_anchor_sim_min, clock_anchor_wall,
+                       clock_rate, clock_state, weather_policy_json, stand_config_json, updated_at
+                FROM sim_sessions
+                WHERE scenario_id = %s
+                ORDER BY created_at ASC
+                """,
+                (sid,),
+            )
+            rows = cur.fetchall()
+            if not rows:
+                new_id = str(uuid.uuid4())
+                cur.execute(
+                    """
+                    SELECT j.id::text AS id, r.selected_algorithm
+                    FROM jobs j
+                    LEFT JOIN results r ON r.job_id = j.id
+                    WHERE j.scenario_id = %s AND j.job_type = 'schedule' AND j.status = 'succeeded'
+                    ORDER BY j.created_at DESC
+                    LIMIT 1
+                    """,
+                    (sid,),
+                )
+                default_sched = cur.fetchone()
+                cur.execute(
+                    """
+                    INSERT INTO sim_sessions (id, name, scenario_id, applied_job_id, applied_method, applied_label)
+                    VALUES (%s, 'Normal Operations', %s, %s, %s, %s)
+                    RETURNING id::text AS id, name, scenario_id::text AS scenario_id, revision,
+                              applied_job_id::text AS applied_job_id, applied_method, applied_label,
+                              applied_config_json, clock_anchor_sim_min, clock_anchor_wall,
+                              clock_rate, clock_state, weather_policy_json, stand_config_json, updated_at
+                    """,
+                    (
+                        new_id,
+                        sid,
+                        default_sched["id"] if default_sched else None,
+                        default_sched["selected_algorithm"] if default_sched else None,
+                        "Initial validated schedule" if default_sched else None,
+                    ),
+                )
+                rows = [cur.fetchone()]
+                _record_session_event(cur, new_id, f"init:{sid}", 0.0, "session", "Simulation session initialized", "Ready at 0m")
+                conn.commit()
+            active = rows[0]
+            cur.execute(
+                """
+                SELECT id::text AS id, sim_time, event_type, title, detail, created_at
+                FROM session_events
+                WHERE session_id = %s
+                ORDER BY created_at DESC
+                LIMIT 40
+                """,
+                (active["id"],),
+            )
+            events = cur.fetchall()
+    return {
+        "sessions": [_serialize_session(r) for r in rows],
+        "active_session": _serialize_session(active, events),
+    }
+
+
+@app.post("/api/operations/sessions", status_code=201)
+def create_session(req: SessionCreateRequest):
+    sid = _validate_uuid(req.scenario_id, "scenario_id")
+    sess_id = str(uuid.uuid4())
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO sim_sessions (id, name, scenario_id)
+                VALUES (%s, %s, %s)
+                RETURNING id::text AS id, name, scenario_id::text AS scenario_id, revision,
+                          applied_job_id::text AS applied_job_id, applied_method, applied_label,
+                          applied_config_json, clock_anchor_sim_min, clock_anchor_wall,
+                          clock_rate, clock_state, weather_policy_json, stand_config_json, updated_at
+                """,
+                (sess_id, req.name, sid),
+            )
+            row = cur.fetchone()
+            _record_session_event(cur, sess_id, f"create:{sess_id}", 0.0, "session", f"Session '{req.name}' created", "")
+        conn.commit()
+    return _serialize_session(row, [])
+
+
+@app.post("/api/operations/sessions/{session_id}/control")
+def control_session(session_id: str, req: SessionControlRequest):
+    sess_id = _validate_uuid(session_id, "session_id")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id::text AS id, name, scenario_id::text AS scenario_id, revision,
+                       applied_job_id::text AS applied_job_id, applied_method, applied_label,
+                       applied_config_json, clock_anchor_sim_min, clock_anchor_wall,
+                       clock_rate, clock_state, weather_policy_json, stand_config_json, updated_at
+                FROM sim_sessions
+                WHERE id = %s
+                FOR UPDATE
+                """,
+                (sess_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Simulation session not found")
+            if req.expected_revision is not None and int(row["revision"]) != int(req.expected_revision):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Session revision conflict (expected {req.expected_revision}, current {row['revision']}). Refresh before applying.",
+                )
+
+            cur_t = _compute_sim_time_now(row)
+            new_rev = int(row["revision"]) + 1
+            anchor_sim = req.sim_time_override if req.sim_time_override is not None else cur_t
+            anchor_wall = row["clock_anchor_wall"]
+            clock_state = row["clock_state"]
+            clock_rate = float(row["clock_rate"])
+            applied_job_id = row["applied_job_id"]
+            applied_method = row["applied_method"]
+            applied_label = row["applied_label"]
+            weather_policy = row["weather_policy_json"]
+            stand_config = row["stand_config_json"]
+
+            if req.action == "start":
+                clock_state = "running"
+                anchor_wall = datetime.now(timezone.utc)
+                if req.clock_rate is not None:
+                    clock_rate = float(req.clock_rate)
+                _record_session_event(cur, sess_id, f"start:{new_rev}", anchor_sim, "clock", f"Simulation started at {int(round(anchor_sim))}m", f"Speed {clock_rate:g}x")
+            elif req.action == "pause":
+                clock_state = "paused"
+                anchor_wall = None
+                _record_session_event(cur, sess_id, f"pause:{new_rev}", anchor_sim, "clock", f"Simulation paused at {int(round(anchor_sim))}m", "")
+            elif req.action == "reset":
+                clock_state = "paused"
+                anchor_sim = 0.0
+                anchor_wall = None
+                _record_session_event(cur, sess_id, f"reset:{new_rev}", 0.0, "clock", "Simulation clock reset to 0m", "")
+            elif req.action == "set_speed":
+                clock_rate = float(req.clock_rate or 1.0)
+                if clock_state == "running":
+                    anchor_wall = datetime.now(timezone.utc)
+            elif req.action == "apply_plan":
+                jid = _validate_uuid(req.job_id or "", "job_id")
+                cur.execute("SELECT status, scenario_id::text AS scenario_id FROM jobs WHERE id = %s", (jid,))
+                jrow = cur.fetchone()
+                if not jrow or jrow["scenario_id"] != row["scenario_id"] or jrow["status"] != "succeeded":
+                    raise HTTPException(status_code=422, detail="Only a succeeded schedule for the active scenario can be applied.")
+                applied_job_id = jid
+                applied_method = req.applied_method or "selected"
+                applied_label = req.applied_label or "Applied optimization schedule"
+                _record_session_event(cur, sess_id, f"apply:{jid}:{new_rev}", anchor_sim, "plan", applied_label, f"Revision {new_rev}")
+            elif req.action == "apply_weather":
+                weather_policy = req.weather_policy or {}
+                stand_config = req.stand_config or {}
+                w_label = str(weather_policy.get("label") or weather_policy.get("weather_type") or "Weather policy applied")
+                _record_session_event(cur, sess_id, f"weather:{new_rev}", anchor_sim, "weather", w_label, "")
+            elif req.action == "record_event" and req.event:
+                ev = req.event
+                dkey = str(ev.get("dedup_key") or f"ev:{new_rev}")
+                _record_session_event(cur, sess_id, dkey, float(ev.get("sim_time", anchor_sim)), str(ev.get("event_type", "ops")), str(ev.get("title", "Event")), str(ev.get("detail", "")))
+                new_rev = int(row["revision"])  # logging an event doesn't bump revision
+
+            cur.execute(
+                """
+                UPDATE sim_sessions
+                SET revision = %s,
+                    clock_anchor_sim_min = %s,
+                    clock_anchor_wall = %s,
+                    clock_rate = %s,
+                    clock_state = %s,
+                    applied_job_id = %s,
+                    applied_method = %s,
+                    applied_label = %s,
+                    weather_policy_json = %s::jsonb,
+                    stand_config_json = %s::jsonb,
+                    updated_at = NOW()
+                WHERE id = %s
+                RETURNING id::text AS id, name, scenario_id::text AS scenario_id, revision,
+                          applied_job_id::text AS applied_job_id, applied_method, applied_label,
+                          applied_config_json, clock_anchor_sim_min, clock_anchor_wall,
+                          clock_rate, clock_state, weather_policy_json, stand_config_json, updated_at
+                """,
+                (
+                    new_rev,
+                    anchor_sim,
+                    anchor_wall,
+                    clock_rate,
+                    clock_state,
+                    applied_job_id,
+                    applied_method,
+                    applied_label,
+                    json.dumps(weather_policy),
+                    json.dumps(stand_config),
+                    sess_id,
+                ),
+            )
+            updated = cur.fetchone()
+            cur.execute(
+                """
+                SELECT id::text AS id, sim_time, event_type, title, detail, created_at
+                FROM session_events
+                WHERE session_id = %s
+                ORDER BY created_at DESC
+                LIMIT 40
+                """,
+                (sess_id,),
+            )
+            events = cur.fetchall()
+        conn.commit()
+    return _serialize_session(updated, events)

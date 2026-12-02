@@ -214,6 +214,7 @@ def _execute_job(job: dict) -> tuple[bool, str | None]:
             provider=int(params.get("provider", 2)),
             new_capacity=int(params["new_capacity"]) if "new_capacity" in params else None,
             target_buffer=target_buffer,
+            resource_type=int(params.get("resource_type", 4)),
         )
     elif d_type == "longer_task":
         task_id = int(params.get("task_id", 5))

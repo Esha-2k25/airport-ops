@@ -7,6 +7,7 @@ isolation, DLQ/crash reconciliation, and transient poll-error backoff.
 """
 
 from __future__ import annotations
+import json
 import time
 import threading
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -96,6 +97,26 @@ def _claim_job_record(
             claimed = cur.fetchone()
         conn.commit()
     return "claimed", claimed
+
+
+def update_job_progress(job_id: str, progress: Dict[str, Any]) -> None:
+    """Safely persist throttled job progress metadata without touching terminal status."""
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE jobs
+                    SET progress_json = %s::jsonb,
+                        updated_at = NOW()
+                    WHERE id = %s
+                      AND status = 'running'
+                    """,
+                    (json.dumps(progress), job_id),
+                )
+            conn.commit()
+    except Exception:
+        pass
 
 
 def _touch_job_lease(job_id: str, worker_id: str) -> None:
@@ -473,8 +494,10 @@ def poll_once(
     hb_thread.start()
 
     try:
+        update_job_progress(job_id, {"phase": "running", "message": f"Running {job['job_type']}"})
         ok, err = execute_fn(job)
         terminal_status = "succeeded" if ok else "failed"
+        final_prog = json.dumps({"phase": "completed" if ok else "failed"})
         with get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -482,12 +505,13 @@ def poll_once(
                     UPDATE jobs
                     SET status = %s,
                         error_message = %s,
+                        progress_json = %s::jsonb,
                         finished_at = COALESCE(finished_at, NOW()),
                         updated_at = NOW()
                     WHERE id = %s
                       AND status NOT IN ('succeeded', 'failed')
                     """,
-                    (terminal_status, err, job_id),
+                    (terminal_status, err, final_prog, job_id),
                 )
             conn.commit()
 

@@ -1,15 +1,17 @@
 import type {
   AlertItem,
-  Disruption,
+  CompareResponse,
   HistoricalInsightsResponse,
   JobRecord,
   JobResultsResponse,
   OverviewResponse,
   Scenario,
   ScenarioConfig,
+  SimulationSession,
   StandRow,
   TaskRow,
   TurnaroundRow,
+  WeatherSimulationResult,
 } from '../types/api';
 
 const REQUEST_TIMEOUT_MS = 20000;
@@ -75,9 +77,9 @@ export const api = {
   ensureDemoScenario: () =>
     request<Scenario & { created: boolean }>('/api/operations/scenarios/ensure-demo', { method: 'POST' }, 30000),
 
-  runAllAnalyses: (scenarioId: string) =>
-    request<{ scenario_id: string; queued: Array<{ job_id: string; job_type: string }>; skipped: Array<{ job_type: string }> }>(
-      `/api/operations/scenarios/${scenarioId}/run-all`,
+  runAllAnalyses: (scenarioId: string, force = false) =>
+    request<{ scenario_id: string; queued: Array<{ job_id: string; job_type: string }>; skipped: Array<{ job_type: string; existing_job_id?: string }> }>(
+      `/api/operations/scenarios/${scenarioId}/run-all${force ? '?force=true' : ''}`,
       { method: 'POST' },
       30000
     ),
@@ -124,11 +126,6 @@ export const api = {
       { method: 'PUT', body: JSON.stringify(payload) }
     ),
 
-  listDisruptions: (scenarioId: string) =>
-    request<{ scenario_id: string; disruptions: Disruption[] }>(
-      `/api/operations/scenarios/${scenarioId}/disruptions`
-    ),
-
   createDisruption: (
     scenarioId: string,
     payload: { name: string; disruption_type: string; parameters: Record<string, number> }
@@ -139,7 +136,7 @@ export const api = {
     ),
 
   submitJob: (payload: Record<string, unknown>) =>
-    request<{ job_id: string; scenario_id: string; job_type: string; queue_name: string; status: string }>(
+    request<{ job_id: string; scenario_id: string; job_type: string; queue_name: string; status: string; cached?: boolean }>(
       '/api/operations/jobs',
       { method: 'POST', body: JSON.stringify(payload) }
     ),
@@ -148,35 +145,76 @@ export const api = {
     const params = new URLSearchParams();
     if (scenarioId) params.set('scenario_id', scenarioId);
     if (jobType) params.set('job_type', jobType);
-    const qs = params.toString();
-    return request<{ jobs: JobRecord[] }>(`/api/operations/jobs${qs ? `?${qs}` : ''}`);
+    const q = params.toString();
+    return request<{ jobs: JobRecord[] }>(`/api/operations/jobs${q ? `?${q}` : ''}`);
   },
 
-  getJob: (jobId: string) => request<JobRecord>(`/api/operations/jobs/${jobId}`),
+  getJob: (jobId: string, includeTasks = false) =>
+    request<JobRecord>(`/api/operations/jobs/${jobId}?include_tasks=${includeTasks}`),
 
   getJobResults: (jobId: string, includeIntervals = true) =>
-    request<JobResultsResponse>(
-      `/api/operations/jobs/${jobId}/results?include_intervals=${includeIntervals ? 'true' : 'false'}`
+    request<JobResultsResponse>(`/api/operations/jobs/${jobId}/results?include_intervals=${includeIntervals}`),
+
+  simulateWeather: (
+    scenarioId: string,
+    payload: {
+      weather_type: string;
+      hold_start: number;
+      hold_duration: number;
+      service_multiplier: number;
+      usable_stands: number;
+      overflow_stands: number;
+      extra_arrivals: number;
+      target_buffer?: number;
+    }
+  ) =>
+    request<{ scenario_id: string; simulation: WeatherSimulationResult }>(
+      `/api/operations/scenarios/${scenarioId}/weather-simulate`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      30000
     ),
 
-  getOverview: (scenarioId?: string) => {
-    const q = scenarioId ? `?scenario_id=${scenarioId}` : '';
-    return request<OverviewResponse>(`/api/analytics/overview${q}`);
-  },
+  getSessions: (scenarioId: string) =>
+    request<{ sessions: SimulationSession[]; active_session: SimulationSession }>(
+      `/api/operations/sessions?scenario_id=${scenarioId}`
+    ),
 
-  listAlerts: (scenarioId?: string) => {
-    const q = scenarioId ? `?scenario_id=${scenarioId}` : '';
-    return request<{ count: number; alerts: AlertItem[] }>(`/api/analytics/alerts${q}`);
-  },
-
-  ackAlert: (alertId: string) =>
-    request<{ id: string; acknowledged: boolean }>(`/api/analytics/alerts/${alertId}/ack`, {
+  controlSession: (
+    sessionId: string,
+    payload: {
+      action: 'start' | 'pause' | 'reset' | 'set_speed' | 'apply_plan' | 'apply_weather' | 'record_event';
+      expected_revision?: number;
+      clock_rate?: number;
+      sim_time_override?: number;
+      job_id?: string;
+      applied_method?: string;
+      applied_label?: string;
+      weather_policy?: Record<string, unknown>;
+      stand_config?: Record<string, unknown>;
+      event?: Record<string, unknown>;
+    }
+  ) =>
+    request<SimulationSession>(`/api/operations/sessions/${sessionId}/control`, {
       method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
-  getHistoricalInsights: () =>
-    request<HistoricalInsightsResponse>('/api/analytics/historical-insights'),
+  getOverview: (scenarioId?: string) =>
+    request<OverviewResponse>(`/api/analytics/overview${scenarioId ? `?scenario_id=${scenarioId}` : ''}`),
 
-  exportReportUrl: (jobId: string, format: 'json' | 'csv') =>
-    `/api/analytics/reports/${jobId}/export?format=${format}`,
+  compareJobs: (scenarioId?: string) =>
+    request<CompareResponse>(`/api/analytics/compare${scenarioId ? `?scenario_id=${scenarioId}` : ''}`),
+
+  listAlerts: (scenarioId?: string) =>
+    request<{ count: number; alerts: AlertItem[] }>(
+      `/api/analytics/alerts${scenarioId ? `?scenario_id=${scenarioId}` : ''}`
+    ),
+
+  ackAlert: (alertId: string) =>
+    request<{ id: string; acknowledged: boolean }>(`/api/analytics/alerts/${alertId}/ack`, { method: 'POST' }),
+
+  getHistoricalInsights: () => request<HistoricalInsightsResponse>('/api/analytics/historical-insights'),
+
+  exportUrl: (jobId: string, format: 'json' | 'csv', style: 'readable' | 'raw' = 'readable') =>
+    `/api/analytics/reports/${jobId}/export?format=${format}&style=${style}`,
 };

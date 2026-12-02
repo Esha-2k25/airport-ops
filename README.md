@@ -1,41 +1,168 @@
-# AirportOps
+﻿# AirportOps
 
-**Airport Ground Operations & Disruption Decision-Support Application**
+**Cloud-Based Intelligent Airport Ground Operations and Disruption Risk Analysis**
 
-AirportOps schedules nonpreemptive aircraft ground-handling steps across parking stands and five independent service providers, checks where extra equipment reduces delays most, tests disruption scenarios, and estimates delay risk across 500 randomized trials.
+AirportOps is a full-stack airport ground operations decision-support application that combines constraint optimization, operational simulation, and cloud-native microservices.
 
-> **Status:** Local Docker Compose application running at `http://127.0.0.1:3000`. Kubernetes (`k8s/`) and AWS Fargate (`deploy/`) assets are validated templates/manifests — **AWS is NOT deployed** and no cloud resources exist.
+## Features
+
+- Interactive airport operations centre
+- Aircraft turnaround timelines and task dependencies
+- Stand occupancy and equipment utilization
+- Greedy and CP-SAT schedule optimization
+- Equipment bottleneck and sensitivity analysis
+- Equipment breakdown and late-arrival simulations
+- Weather disruption and stand-capacity analysis
+- Monte Carlo delay-risk estimation
+- Performance insights and benchmarking
+- CSV and JSON report generation
+
+## Technology Stack
+
+| Layer | Technologies |
+|---|---|
+| Frontend | React, TypeScript, Vite, Nginx |
+| Backend | Python, FastAPI, Uvicorn |
+| Optimization | Google OR-Tools CP-SAT, Greedy Scheduling |
+| Simulation | NumPy, Monte Carlo |
+| Database | PostgreSQL 16 |
+| Containers | Docker, Docker Compose |
+| Orchestration | Kubernetes, ECS, EKS |
+| Cloud Platform | Amazon Web Services |
 
 ## Architecture
 
-Six Docker Compose services (`docker-compose.yml`):
+AirportOps consists of five independently containerized application services.
 
-1. **PostgreSQL (`postgres:16-alpine`)**: Relational + JSONB persistence (`scenarios`, `turnarounds`, `operations`, `disruptions`, `jobs`, `results`, `alerts`, `queue_messages`), serialized via advisory-locked bootstrap (`shared/db.py`).
-2. **Operations API (`services/operations_api`, port `8001`)**: Idempotently loads **Airport Operations Demo** (`FPE.csv`), enforces valid pool capacities (HTTP `422` on impossible zero-vehicle configurations), submits immutable job snapshots, and provides `POST /api/operations/scenarios/{id}/run-all`.
-3. **Optimization Worker (`services/optimization_worker`)**: Consumes optimization tasks (Greedy + OR-Tools CP-SAT schedule optimization, 35-pool bottleneck sweep, and disruption replanning) with structured JSON stdout logging and heartbeat lease extension.
-4. **Risk Simulation Worker (`services/risk_worker`)**: Runs 500-trial seeded arrival/duration simulations and ranks aircraft by expected extra late minutes.
-5. **Analytics & Notification Service (`services/analytics_service`, port `8004`)**: Consumes job events, writes plain-language alerts, exposes read-only KPIs and separate Mendeley 20-stand turnaround statistics, and streams JSON/CSV exports.
-6. **Frontend (`frontend`, port `3000`)**: React + TypeScript + Public Sans wayfinding interface (`Overview`, `Aircraft`, `Planner`, `Reports`, `How this works`) served over Nginx (`NGINX_MODE=compose|ecs`).
+| Microservice | Responsibility |
+|---|---|
+| Frontend | Interactive operational dashboard |
+| Operations API | Scenario management, simulation sessions, weather analysis and job submission |
+| Analytics Service | Performance metrics, alerts and report generation |
+| Optimization Worker | Scheduling, equipment analysis and disruption recovery |
+| Risk Worker | Monte Carlo delay-risk simulation |
 
-## Local Commands & Verification
+PostgreSQL runs as an additional supporting container in the local environment.
 
-```powershell
-# Start full local stack
-docker compose up --build -d
+## AWS Deployment
 
-# Run pure Python, deploy config, and offline AWS moto tests
-.venv\Scripts\python tests\test_engine.py
-.venv\Scripts\python tests\test_deploy_config.py
-.venv\Scripts\python tests\test_aws_adapters.py
+The application was deployed using a hybrid container orchestration architecture.
 
-# Run end-to-end backend suite against running Compose stack
-.venv\Scripts\python tests\test_m2_e2e.py
+- Amazon ECS Fargate: Frontend, Operations API and Analytics Service.
+- Amazon EKS: Optimization Worker and Risk Worker.
+- Amazon EC2: Kubernetes worker node infrastructure.
+- Amazon ECR: Container image registry.
+- Application Load Balancer: HTTP request routing.
+- Amazon SQS: Asynchronous job queues.
+- Amazon SNS: Completion event notifications.
+- Amazon RDS: PostgreSQL database.
+- Amazon S3: Dataset and report storage.
+- AWS IAM: Resource access and service permissions.
+- AWS Secrets Manager: Database credential management.
+- Amazon CloudWatch: Logging and infrastructure monitoring.
+- Amazon VPC: Network isolation and connectivity.
 
-# Run 5-repeat benchmark across default, tight, loose, shortage profiles + generate REPORT_NOTES.md
-.venv\Scripts\python run_m1.py --repeat 5 --cpsat-time 15 --risk-runs 500 --seed 42
-.venv\Scripts\python scripts\generate_report_notes.py
-```
+The deployment was initially implemented using ECS and subsequently extended to EKS for computational workers.
 
-- Web UI: `http://127.0.0.1:3000`
-- Health endpoints: `http://127.0.0.1:3000/health`, `http://127.0.0.1:8001/health`, `http://127.0.0.1:8004/health`
-- Cloud runbook (unexecuted): [deploy/README.md](deploy/README.md) · Kubernetes notes: [k8s/README.md](k8s/README.md)
+The cloud deployment was demonstrated academically. Permanent public hosting is not maintained.
+
+## Optimization and Simulation
+
+Aircraft ground-handling operations are modeled using task precedence graphs and shared resource constraints.
+
+A greedy scheduler constructs a feasible initial schedule. OR-Tools CP-SAT searches for improved task timings while respecting arrival times, service durations, dependencies and equipment capacities.
+
+The optimization objective is to minimize combined aircraft push-back lateness.
+
+Monte Carlo simulation evaluates delay probabilities under randomized arrival and service-duration conditions.
+
+An independent constraint checker validates generated schedules.
+
+## Dataset
+
+Primary benchmark dataset:
+
+https://github.com/spadrona/airport_ground_handling_dataset
+
+The demonstration scenario contains:
+
+- 65 aircraft turnarounds
+- 65 parking stands
+- 592 ground servicing operations
+- 657 task dependencies
+- 5 ground-service providers
+- 35 equipment pools
+
+The demonstration uses adjusted departure targets and equipment capacities while retaining the benchmark task durations and dependencies.
+
+AirportOps uses benchmark-based simulation rather than live airport telemetry.
+
+## Local Installation
+
+Prerequisites:
+
+- Git
+- Docker Desktop
+- Docker Compose
+
+Clone the repository and prepare the primary benchmark dataset at:
+
+    data/raw/ground-handling/airport_ground_handling_dataset-main/files/FPE.csv
+
+Raw datasets are not included in this repository.
+
+Start the application:
+
+    docker compose up -d --build
+
+Check the running services:
+
+    docker compose ps
+
+Open the application:
+
+http://127.0.0.1:3000
+
+Stop the application without deleting database volumes:
+
+    docker compose stop
+
+## Repository Structure
+
+    frontend/       React and TypeScript dashboard
+    engine/         Optimization and simulation algorithms
+    services/       Backend APIs and computational workers
+    shared/         Database, messaging and storage integrations
+    deploy/         AWS deployment scripts and templates
+    k8s/            Kubernetes manifests
+    tests/          Automated tests
+    scripts/        Supporting benchmark utilities
+
+## Testing
+
+The repository includes scheduling, weather simulation, KPI, AWS adapter, deployment configuration and integration tests.
+
+After installing the required Python dependencies:
+
+    python -m unittest tests.test_engine -v
+    python -m unittest tests.test_weather_and_kpi -v
+    python -m unittest tests.test_deploy_config -v
+    python -m unittest tests.test_aws_adapters -v
+
+## Deployment Configuration
+
+Reusable AWS deployment templates are available in deploy/.
+
+Local Kubernetes manifests are available in k8s/.
+
+Some cloud templates reflect the original ECS deployment. The final hybrid ECS/EKS deployment requires account-specific configuration and worker deployment manifests.
+
+Credentials, resolved cloud resource identifiers, generated reports and development artifacts are excluded from version control.
+
+## Limitations
+
+- Airport operations are benchmark-based simulations.
+- Optimization uses constraint programming rather than a trained machine-learning model.
+- Delay probabilities depend on modeled uncertainty assumptions.
+- Weather simulation uses simplified operational assumptions.
+- Live airport integration and production authentication are future extensions.

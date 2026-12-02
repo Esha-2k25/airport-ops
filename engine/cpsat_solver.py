@@ -349,6 +349,8 @@ def _candidate_summary(
         "total_tardiness": kpis["total_orig_tardiness"] if kpis else None,
         "num_late": kpis["num_late"] if kpis else None,
         "total_adjusted_tardiness": kpis["total_adjusted_tardiness"] if kpis else None,
+        "kpis": kpis,
+        "intervals": serialize_task_intervals(inst, sched) if (sched.feasible and chk.passed) else [],
         "error": sched.error,
     }
     return summary, kpis

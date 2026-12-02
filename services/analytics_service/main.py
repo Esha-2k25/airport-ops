@@ -251,6 +251,8 @@ def compare_jobs(
                 f"""
                 SELECT j.id::text AS job_id, j.scenario_id::text AS scenario_id, j.job_type,
                        j.status, j.input_snapshot_json->>'profile' AS profile,
+                       COALESCE((j.input_snapshot_json->>'target_buffer')::int, 0) AS target_buffer,
+                       j.created_at,
                        r.method, r.batch_key, r.solver_status, r.selected_algorithm,
                        r.runtime_s, r.validation_passed, r.metrics_json
                 FROM jobs j
@@ -273,6 +275,8 @@ def compare_jobs(
             "scenario_id": row["scenario_id"],
             "job_type": row["job_type"],
             "profile": row["profile"],
+            "target_buffer": row["target_buffer"],
+            "created_at": row["created_at"],
             "method": row["method"],
             "batch_key": row["batch_key"],
             "solver_status": row["solver_status"],
@@ -363,8 +367,24 @@ def historical_insights():
 
 # ── Report Export ─────────────────────────────────────────────────────────────
 
+_READABLE_EQUIP = {
+    0: "Cabin Crew",
+    1: "Baggage Loader",
+    2: "Cabin Cleaning",
+    3: "Catering",
+    4: "Fuel Vehicle",
+    5: "Water Service",
+    6: "Lavatory Service",
+    7: "Push-Back Tractor",
+}
+
+
 @app.get("/api/analytics/reports/{job_id}/export")
-def export_report(job_id: str, format: str = Query(default="json", pattern="^(json|csv)$")):
+def export_report(
+    job_id: str,
+    format: str = Query(default="json", pattern="^(json|csv)$"),
+    style: str = Query(default="raw", pattern="^(raw|readable)$"),
+):
     jid = _validate_uuid(job_id, "job_id")
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -386,6 +406,140 @@ def export_report(job_id: str, format: str = Query(default="json", pattern="^(js
             rows = cur.fetchall()
     if not rows:
         raise HTTPException(status_code=404, detail="No persisted results found for job")
+
+    r0 = rows[0]
+    m = r0["metrics_json"]
+
+    if style == "readable":
+        if format == "json":
+            if r0["job_type"] in ("schedule", "recovery"):
+                k = m.get("kpis") or {}
+                per_pb = k.get("per_pushback") or []
+                clean_payload = {
+                    "report_category": "Disruption Recovery" if r0["job_type"] == "recovery" else "Turnaround Schedule",
+                    "generated_at": str(r0["finished_at"] or r0["created_at"]),
+                    "all_safety_checks_passed": bool(r0["validation_passed"]),
+                    "summary": {
+                        "total_flights": len(per_pb),
+                        "on_time_flights": len(per_pb) - int(k.get("num_late") or 0),
+                        "delayed_flights": int(k.get("num_late") or 0),
+                        "total_delay_minutes": int(k.get("total_orig_tardiness") or 0),
+                    },
+                    "flights": [
+                        {
+                            "flight": f"Aircraft {int(it['ta_id']):02d}",
+                            "stand": f"Stand {it.get('stand_id')}",
+                            "scheduled_arrival_min": it.get("release"),
+                            "target_departure_min": it.get("T"),
+                            "planned_departure_min": it.get("P"),
+                            "status": "Delayed" if (it.get("orig_tardiness") or 0) > 0 else "On Time",
+                            "delay_minutes": it.get("orig_tardiness") or 0,
+                            "equipment_wait_minutes": it.get("extra_sched_time") or 0,
+                        }
+                        for it in per_pb
+                    ],
+                }
+            elif r0["job_type"] == "risk_simulation":
+                agg = m.get("aggregate") or {}
+                per_ac = m.get("per_aircraft") or []
+                clean_payload = {
+                    "report_category": "Delay Risk Outlook",
+                    "generated_at": str(r0["finished_at"] or r0["created_at"]),
+                    "summary": {
+                        "expected_total_delay_minutes": round(float(agg.get("total_mean_tardiness") or 0), 1),
+                        "planned_delay_minutes": agg.get("nominal_total_tardiness"),
+                        "trials_verified": f"{agg.get('valid_runs', 0)}/{agg.get('requested_runs', 0)}",
+                    },
+                    "flights": [
+                        {
+                            "flight": f"Aircraft {int(it['ta_id']):02d}",
+                            "baseline_status": "Delayed" if (it.get("nominal_tardiness") or 0) > 0 else "On Time",
+                            "chance_of_delay_pct": round(float(it.get("prob_late") or 0) * 100, 1),
+                            "expected_delay_minutes": round(float(it.get("mean_tardiness") or 0), 1),
+                        }
+                        for it in per_ac
+                    ],
+                }
+            else:
+                pools = m.get("all_pools") or []
+                clean_payload = {
+                    "report_category": "Equipment Capacity Analysis",
+                    "generated_at": str(r0["finished_at"] or r0["created_at"]),
+                    "recommendations": [
+                        {
+                            "equipment": _READABLE_EQUIP.get(int(p.get("resource_type") or 0), "Equipment"),
+                            "section": f"Section {p.get('sp')}",
+                            "new_vehicle_count": p.get("augmented_cap"),
+                            "delay_saved_minutes": abs(int(p.get("delta_tardiness") or 0)),
+                            "resulting_delay_minutes": p.get("new_total_tardiness"),
+                            "delayed_flights": p.get("new_num_late"),
+                        }
+                        for p in pools
+                        if (p.get("delta_tardiness") or 0) < 0
+                    ],
+                }
+            raw_bytes = json.dumps(clean_payload, indent=2, default=str).encode("utf-8")
+            out_bytes = store_and_stream_report(jid, "json", raw_bytes)
+            return Response(
+                content=out_bytes,
+                media_type="application/json",
+                headers={"Content-Disposition": f'attachment; filename="airportops_report_{r0["job_type"]}.json"'},
+            )
+
+        buf = io.StringIO()
+        if r0["job_type"] in ("schedule", "recovery"):
+            per_pb = (m.get("kpis") or {}).get("per_pushback") or []
+            fieldnames = [
+                "Flight", "Stand", "Scheduled Arrival (min)", "Target Departure (min)",
+                "Planned Departure (min)", "Status", "Delay (min)", "Equipment Wait Margin (min)",
+            ]
+            writer = csv.DictWriter(buf, fieldnames=fieldnames)
+            writer.writeheader()
+            for it in per_pb:
+                delay = it.get("orig_tardiness") or 0
+                writer.writerow({
+                    "Flight": f"Aircraft {int(it['ta_id']):02d}",
+                    "Stand": f"Stand {it.get('stand_id')}",
+                    "Scheduled Arrival (min)": it.get("release"),
+                    "Target Departure (min)": it.get("T"),
+                    "Planned Departure (min)": it.get("P"),
+                    "Status": "Delayed" if delay > 0 else "On Time",
+                    "Delay (min)": delay,
+                    "Equipment Wait Margin (min)": it.get("extra_sched_time") or 0,
+                })
+        elif r0["job_type"] == "risk_simulation":
+            per_ac = m.get("per_aircraft") or []
+            fieldnames = ["Flight", "Baseline Status", "Chance of Delay (%)", "Average Delay (min)"]
+            writer = csv.DictWriter(buf, fieldnames=fieldnames)
+            writer.writeheader()
+            for it in per_ac:
+                writer.writerow({
+                    "Flight": f"Aircraft {int(it['ta_id']):02d}",
+                    "Baseline Status": "Already Delayed" if (it.get("nominal_tardiness") or 0) > 0 else "On Time",
+                    "Chance of Delay (%)": round(float(it.get("prob_late") or 0) * 100, 1),
+                    "Average Delay (min)": round(float(it.get("mean_tardiness") or 0), 1),
+                })
+        elif r0["job_type"] == "bottleneck":
+            pools = m.get("all_pools") or []
+            fieldnames = ["Equipment Type", "Section", "Tested Fleet Size", "Resulting Total Delay (min)", "Minutes Saved", "Delayed Flights"]
+            writer = csv.DictWriter(buf, fieldnames=fieldnames)
+            writer.writeheader()
+            for it in pools:
+                writer.writerow({
+                    "Equipment Type": _READABLE_EQUIP.get(int(it.get("resource_type") or 0), "Equipment"),
+                    "Section": f"Section {it.get('sp')}",
+                    "Tested Fleet Size": it.get("augmented_cap"),
+                    "Resulting Total Delay (min)": it.get("new_total_tardiness"),
+                    "Minutes Saved": abs(int(it.get("delta_tardiness") or 0)) if (it.get("delta_tardiness") or 0) < 0 else 0,
+                    "Delayed Flights": it.get("new_num_late"),
+                })
+
+        csv_bytes = store_and_stream_report(jid, "csv", buf.getvalue().encode("utf-8"))
+        return Response(
+            content=csv_bytes,
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="airportops_report_{r0["job_type"]}.csv"'},
+        )
 
     if format == "json":
         payload = {

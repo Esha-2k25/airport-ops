@@ -1,35 +1,54 @@
 :root {
-  --bg-canvas: #F6F5F1;
-  --bg-surface: #FFFFFF;
-  --bg-tint: #EEECE6;
+  /* Warm pastel cream canvas + refined editorial Neo-Brutalist hierarchy */
+  --bg-canvas: #FAF3E3;
+  --bg-sidebar: #F3EBDA;
+  --bg-surface: #FFFDF8;
+  --bg-raised: #F4ECE0;
+  --bg-card-tint: #EFF6F2;
 
-  --text-primary: #1B1F24;
-  --text-secondary: #4B535E;
-  --text-muted: #555E69;
+  --text-primary: #1F2421;
+  --text-secondary: #525954;
+  --text-muted: #6C736E;
 
-  --border-divider: #D8D4C9;
-  --border-strong: #9EA4AE;
+  --border-subtle: #D9CEBA;
+  --border-strong: #252A26;
+  --border-crisp: #252A26;
 
-  --accent: #0B4F8A;
-  --accent-hover: #083C6A;
-  --accent-ink: #FFFFFF;
-  --accent-tint: #E9F0F6;
+  /* Muted professional teal, deep charcoal & warm pastel accents */
+  --olive-primary: #252A26;
+  --olive-hover: #141815;
+  --olive-ink: #FFFDF8;
 
-  --warn-bar: #C77700;
-  --warn-text: #8A5000;
-  --success: #2F7D4F;
-  --danger: #B02A37;
-  --danger-bg: #FDF1F2;
+  --sage-secondary: #2B6E68;
+  --sage-hover: #215752;
+  --sage-pale: #D7EFE6;
+  --sage-soft: #E9F6F0;
 
-  /* Max 4 calm colors for timelines */
-  --tl-standard: #0B4F8A;
-  --tl-service: #4B535E;
-  --tl-late: #C77700;
-  --tl-pushback: #2F7D4F;
+  --sand-muted: #FCEEC5;
+  --amber-warn: #A16207;
+  --amber-bg: #FEF3C7;
+  --brick-crit: #9F2D2D;
+  --brick-bg: #FADBD8;
+  --green-ok: #1E6B47;
+  --green-bg: #D5F0E2;
+
+  /* Timeline & chart tokens (soft warm pastels with readable ink contrast) */
+  --tl-standard: #6C91BF;
+  --tl-service: #2B6E68;
+  --tl-pushback: #2E7D5B;
+  --tl-late: #C27829;
+  --tl-crit: #B8423F;
+  --tl-wait: #DFD5C2;
 
   --font-sans: 'Public Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  --radius-sm: 4px;
-  --radius-md: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+
+  --shadow-subtle: 0 2px 6px rgba(31, 36, 33, 0.05);
+  --shadow-crisp: 3px 3px 0 #252A26;
+  --shadow-popover: 0 12px 28px rgba(31, 36, 33, 0.12);
 }

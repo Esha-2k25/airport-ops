@@ -24,3 +24,42 @@ data/processed/
 results/
 *.joblib
 *.pkl
+
+# AI development artifacts
+/.agents/
+/.agents
+/AGENTS.md
+/.tmp_design_refs/
+/AirportOps_Final_Context.md
+/AirportOps_Milestone1_Prompt.md
+/DEPLOYMENT_READINESS.md
+/K8S_EVIDENCE.md
+/OVERNIGHT_PROGRESS.md
+/OVERNIGHT_REPORT.md
+/PROJECT_STATE.md
+/REPORT_NOTES.md
+
+# Temporary files and academic deliverables
+/tmp_audit/
+/report_deliverable/
+/screenshots/
+/docs/PROJECT_SPEC.md
+/h origin main
+*.zip
+*.tar
+*.docx
+*.pptx
+*.pdf
+
+# Sensitive files and local configuration
+*.tfstate
+*.tfstate.*
+*.dump
+*.bak
+kubeconfig
+credentials
+/deploy/generated/
+/deploy/aws-resources.json
+/deploy/ecs-resources.json
+/deploy/eks-resources.json
+/k8s/02-secret.yaml

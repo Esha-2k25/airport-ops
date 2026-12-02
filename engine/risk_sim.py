@@ -141,6 +141,8 @@ def run_risk_simulation(
     nominal_starts = {pb_id: nominal.intervals[pb_id].start for pb_id in pb_ids}
 
     start_samples: Dict[int, List[int]] = {pb_id: [] for pb_id in pb_ids}
+    trial_total_tardiness: List[int] = []
+    trial_num_late: List[int] = []
     valid_runs = 0
     failed_runs = 0
     failure_details: List[dict] = []
@@ -152,8 +154,17 @@ def run_risk_simulation(
         chk = check_schedule(p_inst, sched, capacity, horizon=horizon)
 
         if sched.feasible and chk.passed:
+            run_tard = 0
+            run_late = 0
             for pb_id in pb_ids:
-                start_samples[pb_id].append(sched.intervals[pb_id].start)
+                st = sched.intervals[pb_id].start
+                start_samples[pb_id].append(st)
+                late_m = max(0, st - targets[pb_id])
+                run_tard += late_m
+                if st > targets[pb_id]:
+                    run_late += 1
+            trial_total_tardiness.append(run_tard)
+            trial_num_late.append(run_late)
             valid_runs += 1
         else:
             failed_runs += 1
@@ -188,6 +199,7 @@ def run_risk_simulation(
             mean_add_tard = float(np.mean(sample_tards - nom_tard))
             prob_worse = float(np.mean(samples > P_nom))
             prob_late_adj = float(np.mean(samples > T_adj))
+            p10_tard, p50_tard, p90_tard = [float(x) for x in np.percentile(sample_tards, [10, 50, 90])]
 
             total_risk_count += prob_late
             total_risk_weighted += mean_tard
@@ -205,6 +217,9 @@ def run_risk_simulation(
                 "prob_late": round(prob_late, 4),
                 "prob_late_adjusted": round(prob_late_adj, 4),
                 "mean_tardiness": round(mean_tard, 2),
+                "p10_tardiness": round(p10_tard, 1),
+                "p50_tardiness": round(p50_tard, 1),
+                "p90_tardiness": round(p90_tard, 1),
                 "mean_pushback_shift_vs_nominal": round(mean_pb_shift, 2),
                 "mean_additional_tardiness_vs_nominal": round(mean_add_tard, 2),
                 "mean_extra_vs_nominal": round(mean_pb_shift, 2),  # backward-compatible alias
@@ -229,6 +244,13 @@ def run_risk_simulation(
             })
 
     if valid_runs > 0 and pb_ids:
+        arr_tot = np.array(trial_total_tardiness, dtype=float)
+        counts, edges = np.histogram(arr_tot, bins=min(8, max(3, len(set(trial_total_tardiness)))))
+        histogram = [
+            {"bin_min": round(float(edges[i]), 0), "bin_max": round(float(edges[i + 1]), 0), "count": int(counts[i])}
+            for i in range(len(counts))
+        ]
+        p10_tot, p50_tot, p90_tot = [round(float(x), 1) for x in np.percentile(arr_tot, [10, 50, 90])]
         agg = {
             "requested_runs": n_runs,
             "valid_runs": valid_runs,
@@ -243,6 +265,10 @@ def run_risk_simulation(
             "nominal_total_tardiness": nominal.total_tardiness,
             "nominal_num_late": nominal.num_late,
             "target_buffer": target_buffer,
+            "total_delay_p10": p10_tot,
+            "total_delay_p50": p50_tot,
+            "total_delay_p90": p90_tot,
+            "tardiness_histogram": histogram,
         }
     else:
         agg = {

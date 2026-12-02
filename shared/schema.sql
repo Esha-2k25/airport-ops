@@ -121,3 +121,46 @@ CREATE TABLE IF NOT EXISTS queue_messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_queue_poll ON queue_messages (queue_name, status, visible_at);
+
+-- Additive Milestone 4 / Redesign extensions (idempotent against existing RDS)
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS fingerprint TEXT;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS progress_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS session_id UUID;
+
+CREATE INDEX IF NOT EXISTS idx_jobs_fingerprint_succeeded
+    ON jobs (scenario_id, job_type, fingerprint, created_at DESC)
+    WHERE status = 'succeeded';
+
+CREATE TABLE IF NOT EXISTS sim_sessions (
+    id UUID PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT 'Normal Operations',
+    scenario_id UUID NOT NULL REFERENCES scenarios(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL DEFAULT 1,
+    applied_job_id UUID,
+    applied_method TEXT,
+    applied_label TEXT,
+    applied_config_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    clock_anchor_sim_min DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    clock_anchor_wall TIMESTAMPTZ,
+    clock_rate DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+    clock_state TEXT NOT NULL DEFAULT 'paused',
+    weather_policy_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    stand_config_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS session_events (
+    id UUID PRIMARY KEY,
+    session_id UUID NOT NULL REFERENCES sim_sessions(id) ON DELETE CASCADE,
+    dedup_key TEXT NOT NULL,
+    sim_time DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    event_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (session_id, dedup_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_events_session_created
+    ON session_events (session_id, created_at DESC);

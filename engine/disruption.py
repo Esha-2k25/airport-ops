@@ -140,20 +140,21 @@ def scenario_fuel_shortage(
     provider: int = 2,
     new_capacity: Optional[int] = None,
     target_buffer: int = 0,
+    resource_type: int = 4,
 ) -> DisruptionResult:
     """
-    Provider fuel (type 4) capacity reduced (default: provider 2 reduced by 1, min 1 unless explicit).
+    Provider equipment capacity reduced (default: provider 2 fuel type 4 reduced by 1, min 1 unless explicit).
     """
     validate_capacity(inst, base_capacity)
     cap = deepcopy(base_capacity)
-    key = (provider, 4)
+    key = (provider, resource_type)
     if new_capacity is not None:
         if new_capacity < 0:
-            raise ValueError(f"Fuel capacity cannot be negative: {new_capacity}")
+            raise ValueError(f"Equipment capacity cannot be negative: {new_capacity}")
         cap[key] = new_capacity
     else:
         cap[key] = max(1, cap.get(key, 2) - 1)
-    desc = f"Fuel shortage: SP{provider}/fuel cap set to {cap[key]}"
+    desc = f"Equipment shortage: SP{provider}/type{resource_type} cap set to {cap[key]}"
     return run_disruption_scenario(
         "fuel_shortage", desc, inst, cap, horizon, cp_starts, time_limit_sec, target_buffer=target_buffer
     )
